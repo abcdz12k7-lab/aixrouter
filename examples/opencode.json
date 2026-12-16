@@ -5,7 +5,7 @@
       "npm": "@ai-sdk/openai-compatible",
       "name": "Aix Gemini Gateway",
       "options": {
-        "baseURL": "https://YOUR-RENDER-DOMAIN.onrender.com/v1",
+        "baseURL": "https://aixrouter.onrender.com/v1",
         "apiKey": "{env:GATEWAY_API_KEY}"
       },
       "models": {

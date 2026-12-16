@@ -2,7 +2,9 @@
 
 Generated for the deployed/verified state of the Aix Gemini Gateway (OpenAI-compatible gateway wrapping Google Gemini web endpoints).
 
-Status legend: **PASS** = verified working | **LOCAL PASS** = verified on local machine only | **NOT TESTED** = cannot test until a public URL exists | **BLOCKED** = missing credential/access; exact steps below.
+Last verified: 2026-12-16 (UTC) / 2026-12-17 (local) · Version `1.2.0` · Git HEAD on both remotes: `ea2cfa8` + docs commit on top (see `git log --oneline -1`).
+
+Status legend: **PASS** = verified working | **LOCAL PASS** = verified on this machine's residential egress only | **BLOCKED** = blocked by an external dependency (exact cause below) | **NOT TESTED** = not exercised.
 
 ---
 
@@ -10,85 +12,84 @@ Status legend: **PASS** = verified working | **LOCAL PASS** = verified on local 
 
 **Status: PASS**
 
-- URL: `https://github.com/srikanthcode/aix-gemini-gateway`
-- Visibility: **Private**
-- Branch: `main`
-- Upstream source: `https://github.com/Sophomoresty/gemini-web2api` (MIT, commit `2bb988bfcbb82a7fab5d2c99aa5560ff40d64f7e`, preserved in git history)
+- Private origin: `https://github.com/srikanthcode/aix-gemini-gateway` (Private, branch `main`)
+- Public mirror / Render source: `https://github.com/abcdz12k7-lab/aixrouter` (Public, branch `main`)
+- Upstream source: `https://github.com/Sophomoresty/gemini-web2api` (MIT, commit `2bb988bfcbb82a7fab5d2c99aa5560ff40d64f7e`, preserved in git history and `README.upstream.md`; never pushed to)
 
 ## 2. Git push confirmation
 
 **Status: PASS**
 
-- Latest local commit: see `git log --oneline -1`
-- Verified remote HEAD via GitHub API: `29f9ad82e083565ed7f4604d390dd1b6f3d6c809`
-- Push mechanism: Git Credential Manager (authenticated as `srikanthcode`)
-- Note: `gh` CLI and Render CLI are not installed on this machine; verification used direct GitHub API calls with the stored credential.
+- Latest code commit: `ea2cfa8` — `fix(streaming): return JSON error before first token, in-band error event mid-stream`
+- `main` is synchronized on both `origin` (HTTPS, Git Credential Manager as `srikanthcode`) and `aixrouter` (SSH key `id_ed25519`); this docs update is committed on top.
+- Note: `gh` CLI and Render CLI are not installed on this machine; verification used direct HTTPS checks and the GitHub API.
 
 ## 3. Render deployment
 
-**Status: BLOCKED — no Render account access from this machine**
+**Status: PASS — live**
 
-No Render CLI, no `RENDER` API token, no browser session. Deployment must be done from the Render dashboard:
-
-1. Log in at `https://dashboard.render.com` (GitHub account `srikanthcode`).
-2. **New → Blueprint**.
-3. Connect the repository `srikanthcode/aix-gemini-gateway` (private; approve Render access if prompted).
-4. Render reads `render.yaml` automatically and proposes:
-   - Service: Web Service, name `aix-gemini-gateway`
-   - Runtime: Python
-   - Branch: `main`
-   - Plan: Free
-   - Health Check Path: `/health`
-   - Build Command: `pip install -r requirements.txt`
-   - Start Command: `python -u gemini_web2api.py --port $PORT`
-   - Environment: `APP_ENV=production`
-5. When prompted for `GATEWAY_API_KEYS` (`sync: false` in `render.yaml`), paste the full key from:
-   `C:\Users\Lenovo\New folder (18)\aix-gemini-gateway-credentials.txt`
-6. Click **Apply**. Auto-deploy is enabled on commit (`autoDeployTrigger: commit`).
-
-**Do not commit the key anywhere. It lives only in that credentials file and in the Render environment variable.**
+- Service: `aixrouter` on Render, deployed from `abcdz12k7-lab/aixrouter` (`main`) as a **Docker** web service (Dockerfile: `python:3.12-slim`, non-root uid `10001`, internal port `10000`, `python -u gemini_web2api.py --port ${PORT:-8081}`).
+- Created by the account owner from the Render dashboard (no Render CLI/API token on this machine). Auto-deploy on push is active: pushing `ea2cfa8` triggered a redeploy, confirmed by `/ready` uptime resetting (397 s → 15 s) and the new streaming behaviour going live.
+- Environment variables set in the Render dashboard (never in the repo):
+  - `APP_ENV=production`
+  - `REQUIRE_API_KEY=true`
+  - `GATEWAY_API_KEYS=<value from credentials file>`
+  - Do **not** set `PORT` or `HOST` on Render (injected by the platform/Dockerfile).
+- The earlier `gemini-web2api.onrender.com` service is suspended and unused.
+- Do not commit the key anywhere. It lives only in the credentials file and the Render environment variable.
 
 ## 4. Public HTTPS URL
 
-**Status: BLOCKED — pending Render deploy**
-
-Expected form (fill in after deploy):
+**Status: PASS**
 
 ```
-https://aix-gemini-gateway.onrender.com
+https://aixrouter.onrender.com
 ```
 
-or the custom subdomain Render assigns. Only claim this URL after the service shows **Live** in the dashboard.
+- API base URL: `https://aixrouter.onrender.com/v1`
+- Confirmed live over HTTPS; response headers include `server: cloudflare` and `x-render-origin-server: BaseHTTP/0.6 Python/3.12.16` (Docker container answering).
+- Render Free plan sleeps after ~15 min idle: first request after idle may take 30–60 s (cold start).
 
-## 5. Health endpoint
+## 5. Health endpoints
 
-**Status: LOCAL PASS / Render NOT TESTED**
+**Status: PASS (remote)**
 
-- Local: `GET http://127.0.0.1:<port>/health` → `200`, public (no auth).
-- After deploy: `curl https://<render-url>/health` must return `200` before any inference test.
+| Endpoint | Auth | Observed remote result |
+|---|---|---|
+| `GET /health` | public | `200` JSON health payload |
+| `GET /ready` | public | `200` `{"status": "ready", "version": "1.2.0", "checks": {"streaming": "httpx", "tool_calling": true}, ...}` |
 
 ## 6. API key authentication
 
-**Status: LOCAL PASS**
+**Status: PASS (remote + local)**
 
-- Mandatory when `APP_ENV=production` or `REQUIRE_API_KEY=true`.
-- Missing key → HTTP `401` (fail-fast exit code 2 at startup if no key configured at all).
-- Accepts `Authorization: Bearer sk-aix-...`, `x-api-key`, `x-goog-api-key`, `?key=`.
-- Comparison is constant-time. Public routes: `/`, `/health`, `/ready`.
+Verified against the live Render deployment:
+
+| Check | Result |
+|---|---|
+| `GET /v1/models` without key | `401` |
+| `GET /v1/models` with invalid key | `401` |
+| `GET /v1/models` with valid `Authorization: Bearer` key | `200`, all 9 models |
+| `GET /v1beta/models` with `x-goog-api-key` | `200`, all 9 models |
+| `/health`, `/ready` without key | `200` (public by design) |
+
+Local test suite additionally covers `x-api-key`, `?key=`, key rotation (second key), constant-time comparison, and fail-fast startup (exit code 2) when production starts without a key.
 
 ## 7. Key storage and secure retrieval
 
 **Status: PASS**
 
 - File: `C:\Users\Lenovo\New folder (18)\aix-gemini-gateway-credentials.txt` (outside the git repo)
-- ACL: inheritance removed, only current user has read/write (`icacls /inheritance:r /grant:r ...`)
-- Format: `sk-aix-` + `secrets.token_urlsafe(32)` (50 chars total), generated by `scripts/generate_api_key.py`
-- Never printed in full in logs, reports, commits, or chat; only the prefix is shown publicly
-- Retrieval: open the file in Notepad or run `Get-Content <path>` in a private terminal, then paste into Render's `GATEWAY_API_KEYS`
+- ACL: inheritance removed, only the current user has read/write
+- Format: `sk-aix-` + `secrets.token_urlsafe(32)` (50 chars total), generated by `scripts/generate_api_key.py`; **not regenerated**
+- Only the prefix `sk-aix-rEzr...` has been shown publicly; the full key was never printed in logs, reports, commits, or chat output, and was never written to git or any example file.
+- The same key is configured as `GATEWAY_API_KEYS` on Render and as the persistent user environment variable `GATEWAY_API_KEY` (User scope) on this machine for local OpenCode use.
 
 ## 8. Model list
 
-**Status: PASS (registered locally; same list will be served by `/v1/models`)**
+**Status: PASS (remote)**
+
+`GET /v1/models` and `GET /v1beta/models` on the live deployment return all 9 models:
 
 | Model | Notes |
 |---|---|
@@ -102,103 +103,135 @@ or the custom subdomain Render assigns. Only claim this URL after the service sh
 | `gemini-auto` | |
 | `gemini-flash-lite` | |
 
-Unknown model → HTTP `404`. `@think=0..4` suffix supported.
+Unknown model → HTTP `404` (local tests). `@think=0..4` suffix supported.
 
-## 9. Inference
+## 9. Real cloud AI inference
 
-**Status: LOCAL PASS**
+**Status: BLOCKED (upstream) — local PASS**
 
-- Local non-stream `POST /v1/chat/completions` → `200`, real content, `finish_reason: "stop"`.
-- Live tests used the real upstream Google endpoints (no mocks).
-- Render datacenter egress not yet verified (Google may rate-limit or block cloud IPs).
+Google blocks/throttles Render's datacenter egress for the Gemini web endpoint. Observed against the live deployment with a valid key:
+
+| Request | Observed result |
+|---|---|
+| Non-stream `POST /v1/chat/completions` (`gemini-3.6-flash`) | `502` JSON `{"error": {"message": "upstream error: HTTP Error 429: Too Many Requests", "type": "server_error", "code": "upstream_error"}}` |
+| Streaming `POST /v1/chat/completions` (`stream: true`) | `502` JSON `upstream_error`; upstream returned `302 Found` redirect to `https://www.google.com/sorry/index?...` (Google anti-bot interstitial) |
+| OpenCode agent request to production | `502` JSON `upstream_error` with `"upstream error: HTTP Error 405: Method Not Allowed"` (another Google-side rejection) |
+| `scripts/live_test.py` against production | exit code 2, `BLOCKED: HTTP 502 ... upstream error: HTTP Error 429: Too Many Requests` |
+
+The gateway behaves correctly and honestly: sanitized `502 upstream_error` (or timeout `504`), no fake success, bounded retries only.
+
+**Root cause:** Google's anti-bot policy toward the cloud/datacenter IP — **not** a gateway defect. Mitigation options: run the same gateway on a residential/self-hosted egress (verified working locally), or use `--proxy` (CLI argument only; no proxy available in this environment). Uploading a personal Google cookie to cloud hosting is discouraged in `SECURITY.md` and would not fix an IP-level block.
+
+**LOCAL PASS:** real non-stream inference, real streaming, and tool calling all verified through the same code on this machine's residential egress (no mocks).
 
 ## 10. Streaming
 
-**Status: LOCAL PASS**
+**Status: PASS (failure contract verified remote after fix) · real token streaming LOCAL PASS / remote BLOCKED by §9**
 
-- `stream: true` → `text/event-stream` chunks, terminated by `data: [DONE]`.
-- Partial-stream upstream failure aborts the response (no fake 200, no silent truncation).
+Bug found and fixed in `ea2cfa8`: previously, when the upstream failed before producing any token, the server had already committed `HTTP 200` + an SSE role chunk and then closed silently. New behaviour, verified with the test suite and against the live deployment:
+
+- **Upstream failure before the first token** → plain JSON error, never an empty `200` SSE:
+  - `POST /v1/chat/completions` (`stream: true`): `502` `{"error": {"message": "upstream error: ...", "type": "server_error", "code": "upstream_error"}}` (timeout → `504`, `upstream_timeout`). Observed live on Render in ~1.26 s with the upstream `302 → google.com/sorry` message.
+  - `POST /v1beta/models/{model}:streamGenerateContent`: `502` `{"error": {"code": 502, "message": "...", "status": "UNAVAILABLE"}}` (timeout → `504`, `DEADLINE_EXCEEDED`). Observed live on Render in ~0.99 s.
+- **Upstream failure mid-stream** → SSE error event is written in-band (OpenAI shape `{"error": {"message", "type", "code"}}`; Google shape `{"error": {"code", "message", "status"}}`), then the stream closes **without** a `finish_reason: "stop"` chunk and **without** `data: [DONE]` (covered by automated tests).
+- **Success path (local, real upstream):** role chunk → content `"hello"` → `finish_reason: "stop"` → `data: [DONE]` in ~5.5 s.
 
 ## 11. Tool calling
 
-**Status: LOCAL PASS (with flakiness caveat)**
+**Status: LOCAL PASS / remote BLOCKED by §9**
 
-- Verified end-to-end: turn 1 returns `finish_reason: "tool_calls"` with a parsed `get_current_weather({"city":"Tokyo"})`; turn 2 (prose tool-result history) returns an answer that actually uses the tool result.
-- Caveat: the upstream model occasionally refuses and replies with plain text (`finish_reason: "stop"`) instead of emitting a tool call. This is an upstream behavior, not a gateway bug. Retry the request if tools are mandatory.
-- Implementation: prompt-emulated (OpenAI path verified; Google `generateContent` path rewritten for consistency, not separately live-tested).
+- Verified end-to-end locally (OpenAI path): turn 1 returns `finish_reason: "tool_calls"` with a parsed `get_current_weather({"city":"Tokyo"})`; turn 2 fed with `Result from get_current_weather: ...` returns an answer that uses the tool result.
+- Verified again locally through OpenCode: the model invoked OpenCode's `read`, `glob`, and `edit` tools through the gateway (see §12).
+- Implementation is prompt-emulated (single-turn function/tool block), not a native Google API feature. Caveat: the upstream web model occasionally replies in plain text (`finish_reason: "stop"`) instead of a tool call; retry if tools are mandatory.
+- The Google `generateContent` path was rewritten consistently but has not been separately live-tested (remote inference is blocked).
 
 ## 12. OpenCode integration
 
-**Status: SCHEMA VALIDATED (OpenCode 1.19.6) — live agent test NOT TESTED (needs deployed URL)**
+**Status: CONFIG PASS (live, validated) · LOCAL CODING-AGENT PASS · PRODUCTION BLOCKED (upstream inference §9)**
 
-Config file ready: `examples/opencode.json` (provider `aix-gemini`, `@ai-sdk/openai-compatible`, all 9 models). The `provider` (singular) / `npm` / `options` schema was validated with `opencode debug config`; the older `providers`/`package`/`settings` form is silently ignored by OpenCode 1.19.6.
+Live config updated: `C:\Users\Lenovo\.config\opencode\opencode.jsonc`
 
-Steps after deploy:
-1. Merge the `provider.aix-gemini` block from `examples/opencode.json` into your OpenCode config (keep existing providers untouched).
-2. Set `baseURL` to `https://<render-url>/v1`.
-3. Export `GATEWAY_API_KEY` (or `GATEWAY_API_KEYS`) with the key from the credentials file.
-4. Run `opencode` and select `aix-gemini/gemini-3.6-flash` in the model picker.
+- Added `provider.aix-gemini`: `"npm": "@ai-sdk/openai-compatible"`, `"baseURL": "https://aixrouter.onrender.com/v1"`, `"apiKey": "{env:GATEWAY_API_KEY}"`, all 9 models.
+- Existing providers `tokenjuice` and `blockrun123` are preserved untouched; default model unchanged.
+- Persistent user environment variable `GATEWAY_API_KEY` (User scope) set from the credentials file (length 50, verified); value never printed.
+- Validated with `opencode debug config` (exit 0): resolves providers `aix-gemini`, `tokenjuice`, `blockrun123`, with `aixrouter.onrender.com/v1` as the Aix base URL and the key masked.
+- `examples/opencode.json` and `examples/opencode.json.example` now carry `https://aixrouter.onrender.com/v1`.
+
+Coding-agent test (isolated sample project, `app.py` with `add(a, b)` returning `a - b`; task: fix it):
+
+| Target | Result |
+|---|---|
+| Production `https://aixrouter.onrender.com/v1` | Request reached `/v1/chat/completions`; OpenCode surfaced `APIError ... statusCode 502 ... "upstream error: HTTP Error 405: Method Not Allowed"` (Google blocking Render IP). File unchanged. **BLOCKED by upstream inference.** |
+| Local gateway `http://127.0.0.1:18099/v1` (same provider config and key) | `opencode run --pure --auto ... -m aix-gemini/gemini-3.6-flash` → exit 0 in ~33 s. Tool calls `read`, `glob`, `edit` executed and `app.py` changed to `return a + b`; `add(2, 3) == 5` verified; final text: "Fixed `add(a, b)` in `app.py` to return `a + b`." **PASS.** |
+
+Caveat found while testing (environment-induced, not a gateway bug): this machine has ~400 installed skills, which OpenCode embeds into its main request system prompt as a `<available_skills>` catalog (~442,000 characters). Gemini web truncates prompts that large before reaching the trailing user message, so the agent replies generically. Setting `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=true` and `OPENCODE_DISABLE_EXTERNAL_SKILLS=true` for the run (or reducing the skill catalog) removes the problem; the gateway faithfully forwards whatever prompt the client sends.
 
 ## 13. External SDK / client examples
 
-**Status: examples created; live remote test NOT TESTED**
+**Status: examples updated with production URL; live remote inference BLOCKED by §9**
 
-| Client | File | Tested locally |
+| Client | File | State |
 |---|---|---|
-| Python (openai SDK) | `examples/python_example.py` | yes |
-| Node.js | `examples/node_example.js` | yes |
+| Python (openai SDK) | `examples/python_example.py` | tested locally |
+| Node.js | `examples/node_example.js` | tested locally |
 | TypeScript | `examples/typescript_example.ts` | compile-checked |
-| PowerShell / curl | `examples/curl_example.sh`, `examples/powershell_example.ps1` | yes |
-| Postman | `examples/postman_collection.json` | structure verified |
-| ProRouter / AixGateway | `examples/pro_router_aixgateway.md` | config documented |
-| OpenCode | `examples/opencode.json` | config documented |
+| PowerShell / curl | `examples/curl_example.sh`, `examples/powershell_example.ps1` | tested locally |
+| Postman | `examples/postman_collection.json` | base URL updated to `https://aixrouter.onrender.com` |
+| ProRouter / AixGateway | `examples/pro_router_aixgateway.md` | production URL + live limitation documented |
+| OpenCode | `examples/opencode.json`, `examples/opencode.json.example` | base URL updated; live config validated |
 
 ## 14. Cloud independence
 
-**Status: NOT TESTED — requires deployed URL**
+**Status: PASS with caveat**
 
-Claim: once deployed on Render, clients on any machine with the URL + key can call the gateway; no local process is required. This cannot be proven until Step 4–7 are completed from the Render dashboard.
+- The Render-hosted gateway answers `/health`, `/ready`, `/v1/models`, `/v1beta/models` and enforces auth over public HTTPS with no local process running — verified from this machine over the internet.
+- Real model inference from that cloud deployment is blocked upstream by Google's IP policy (§9). Today, working inference requires the gateway to run on a non-datacenter egress (e.g., this local machine); clients then point at that local URL instead.
 
 ## 15. Production readiness
 
-**Status: PARTIAL**
+**Status: BLOCKED (upstream inference) — gateway itself healthy**
 
-Done: mandatory auth in production, constant-time key compare, rate limiting, CORS, error contract (400/401/403/404/413/429/500/502/503/504 with `Retry-After`), 74 passing tests, live inference/streaming/tool-calling verified, fail-fast startup, key hygiene (no secrets in repo, ACL-restricted credentials file), `render.yaml` Blueprint.
+- Done: mandatory auth in production, constant-time key compare, rate limiting, concurrency cap, body cap, CORS, sanitized error contract (400/401/403/404/413/429/500/502/503/504 with `Retry-After`), streaming failure contract fix, **78 passing tests**, live local inference/streaming/tool-calling/OpenCode agent verified, fail-fast startup, key hygiene, hardened Dockerfile, Render Docker deployment live and auto-deploying.
+- Blocking: Google returns HTTP 429 / 302→`google.com/sorry` / 405 to Render's datacenter IP → real inference (and therefore tool calling and the OpenCode agent) cannot complete in the cloud. Not fixable in application code; requires a different egress (residential/self-hosted gateway or `--proxy`).
+- Local Server Required: **YES** for working inference today; **NO** for cloud health/auth/model-list.
 
-Outstanding: Render deploy, cold-start behavior on free plan (sleeps after ~15 min idle; first request 30–60 s), cloud-IP behavior against Google, remote SDK smoke tests.
-
-## 16. Final expected output (after deploy)
+## 16. Final output
 
 ```
-GitHub repo   : https://github.com/srikanthcode/aix-gemini-gateway  (private)
-Render URL    : https://<fill-after-deploy>.onrender.com
-Health        : curl https://<url>/health            -> 200 {"status":"ok"}
-Auth          : curl -H "Authorization: Bearer ***" https://<url>/v1/models -> 200, 9 models
-Inference     : POST /v1/chat/completions           -> 200, real content
-Streaming     : POST /v1/chat/completions stream    -> SSE ... data: [DONE]
-Tool calling  : POST /v1/chat/completions + tools   -> finish_reason=tool_calls (retry on rare refusal)
-OpenCode      : opencode with aix-gemini provider   -> working chat
-Key location  : C:\Users\Lenovo\New folder (18)\aix-gemini-gateway-credentials.txt (never in git)
+Provider Name            : Aix Gemini Gateway
+Production Base URL      : https://aixrouter.onrender.com/v1
+API Key                  : C:\Users\Lenovo\New folder (18)\aix-gemini-gateway-credentials.txt (never printed or committed)
+Available Models         : gemini-3.6-flash (default), gemini-3.7-flash, gemini-3.5-flash,
+                           gemini-3.5-flash-thinking, gemini-3.5-flash-thinking-lite,
+                           gemini-3.1-pro, gemini-3.1-pro-enhanced, gemini-auto, gemini-flash-lite
+Recommended Coding Model : gemini-3.6-flash
+Streaming                : PASS (failure contract verified remote; real streaming LOCAL PASS / remote BLOCKED by Google)
+Tool Calling             : PASS locally / remote BLOCKED by Google
+Real Cloud AI Inference  : FAIL / BLOCKED (Google 429, 302 -> google.com/sorry, 405 from Render IP)
+OpenCode Integration     : PASS locally (config live-validated, coding agent edited sample project)
+                           / BLOCKED for production inference (upstream Google block)
+Local Server Required    : YES for working inference today / NO for cloud health, auth and model list
+Production Readiness     : BLOCKED (upstream IP block; gateway code, deploy, auth and error contract healthy)
 ```
 
 ---
 
 ## Verification table
 
-| # | Item | Status | Evidence / next step |
+| # | Item | Status | Evidence |
 |---|---|---|---|
-| 1 | GitHub repo URL | **PASS** | `https://github.com/srikanthcode/aix-gemini-gateway` (private) |
-| 2 | Push to GitHub | **PASS** | remote HEAD verified via GitHub API |
-| 3 | Render deployment | **BLOCKED** | no Render access; dashboard steps in §3 |
-| 4 | Public HTTPS URL | **BLOCKED** | pending §3; form `https://<name>.onrender.com` |
-| 5 | Health endpoint | **LOCAL PASS** / remote NOT TESTED | local `/health` 200; re-test after deploy |
-| 6 | API key auth | **LOCAL PASS** | fail-fast + 401 + constant-time compare verified |
-| 7 | Key storage/retrieval | **PASS** | ACL-restricted file outside repo, path in §7 |
-| 8 | Model list | **PASS** | 9 models registered, 404 on unknown |
-| 9 | Inference | **LOCAL PASS** | live chat 200, no mocks |
-| 10 | Streaming | **LOCAL PASS** | SSE + `data: [DONE]` |
-| 11 | Tool calling | **LOCAL PASS** | e2e 2-turn verified; rare upstream refusal → retry |
-| 12 | OpenCode integration | **NOT TESTED** | `examples/opencode.json` ready; needs URL + key |
-| 13 | External SDKs (OpenAI Py/JS/TS, PowerShell, curl, Postman, ProRouter, AixGateway) | examples PASS / live NOT TESTED | files in `examples/`; remote smoke test after deploy |
-| 14 | Cloud independence | **NOT TESTED** | requires deployed URL |
-| 15 | Production readiness | **PARTIAL** | auth/limits/tests done; deploy + cloud-IP checks outstanding |
+| 1 | GitHub repo URL | **PASS** | private origin `srikanthcode/aix-gemini-gateway`; public mirror `abcdz12k7-lab/aixrouter` |
+| 2 | Push to GitHub | **PASS** | both remotes synced at `ea2cfa8` (+ docs commit) |
+| 3 | Render deployment | **PASS** | service `aixrouter`, Docker, auto-deploy confirmed via `/ready` uptime reset |
+| 4 | Public HTTPS URL | **PASS** | `https://aixrouter.onrender.com` live (Python/3.12.16 origin, Cloudflare edge) |
+| 5 | Health endpoints | **PASS (remote)** | `/health` 200, `/ready` 200 (`version 1.2.0`, streaming `httpx`, tool_calling true) |
+| 6 | API key auth | **PASS (remote + local)** | 401 without/invalid key; 200 with key on `/v1/models`; `/v1beta/models` 200 via `x-goog-api-key` |
+| 7 | Key storage/retrieval | **PASS** | ACL-restricted file outside repo; never printed; persisted as User env var + Render env |
+| 8 | Model list | **PASS (remote)** | 9 models on `/v1/models` and `/v1beta/models`; 404 unknown (local tests) |
+| 9 | Real cloud AI inference | **BLOCKED** | Render IP → Google 429 / 302→sorry / 405 → gateway 502 `upstream_error`; `live_test.py` exit 2 BLOCKED; LOCAL PASS |
+| 10 | Streaming | **PASS (contract, remote)** / LOCAL PASS success path / remote BLOCKED | pre-content failure → 502 JSON on both chat and Google routes; mid-stream error events tested; local real SSE verified |
+| 11 | Tool calling | **LOCAL PASS** / remote BLOCKED | 2-turn live test; OpenCode tool calls `read`/`glob`/`edit` via local gateway |
+| 12 | OpenCode integration | **CONFIG PASS + LOCAL PASS** / production BLOCKED | live config merged & validated; coding agent fixed `app.py` locally; production returned 502 upstream_error |
+| 13 | External SDK / client examples | examples updated / remote BLOCKED | base URLs set to `https://aixrouter.onrender.com/v1`; remote inference blocked by §9 |
+| 14 | Cloud independence | **PASS (caveat)** | cloud serves health/auth/models without local process; real inference needs non-datacenter egress |
+| 15 | Production readiness | **BLOCKED** | gateway healthy, 78 tests pass, deploy/auth/models verified; Google IP block stops real inference in cloud |

@@ -2,7 +2,7 @@
 """Real inference smoke test against a deployed Aix Gemini Gateway.
 
 Environment:
-    GATEWAY_BASE_URL   e.g. https://aix-gemini-gateway.onrender.com/v1
+    GATEWAY_BASE_URL   e.g. https://aixrouter.onrender.com/v1
     GATEWAY_API_KEY    sk-aix-...
     GATEWAY_MODEL      optional, default gemini-3.5-flash
 

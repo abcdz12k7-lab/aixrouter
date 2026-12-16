@@ -157,8 +157,9 @@ the key was not set (§12). Fix it under Environment and **Manual Deploy**.
 
 ## 17. Find the public Render URL
 
-Service → top of page: `https://aix-gemini-gateway.onrender.com`
-(your name may differ — **use the URL Render shows**, never guess).
+Service → top of page: `https://<your-service>.onrender.com`
+(the current Aix deployment is live at `https://aixrouter.onrender.com`;
+**use the URL Render shows**, never guess).
 Your API base URL is that URL + `/v1`.
 
 ## 18. Test the model listing
