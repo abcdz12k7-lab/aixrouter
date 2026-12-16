@@ -1,0 +1,77 @@
+{
+  "info": {
+    "name": "Aix Gemini Gateway",
+    "description": "OpenAI-compatible endpoints exposed by the Aix Gemini Gateway. Set the collection variable gateway_base_url to your Render URL (no trailing slash) and gateway_api_key to your sk-aix-... key.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "gateway_base_url", "value": "https://YOUR-RENDER-DOMAIN.onrender.com" },
+    { "key": "gateway_api_key", "value": "PASTE-KEY-FROM-credentials-file" },
+    { "key": "model", "value": "gemini-3.6-flash" }
+  ],
+  "auth": {
+    "type": "bearer",
+    "bearer": [{ "key": "token", "value": "{{gateway_api_key}}", "type": "string" }]
+  },
+  "item": [
+    {
+      "name": "Health (no auth)",
+      "request": { "method": "GET", "url": "{{gateway_base_url}}/health" }
+    },
+    {
+      "name": "List models",
+      "request": { "method": "GET", "url": "{{gateway_base_url}}/v1/models" }
+    },
+    {
+      "name": "Chat completions",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"model\": \"{{model}}\",\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"Reply with exactly: OK\" }\n  ]\n}"
+        },
+        "url": "{{gateway_base_url}}/v1/chat/completions"
+      }
+    },
+    {
+      "name": "Chat completions (stream)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Accept", "value": "text/event-stream" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"model\": \"{{model}}\",\n  \"stream\": true,\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"Count from 1 to 5.\" }\n  ]\n}"
+        },
+        "url": "{{gateway_base_url}}/v1/chat/completions"
+      }
+    },
+    {
+      "name": "Chat completions (tool calling)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"model\": \"{{model}}\",\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"What is the current weather in Tokyo?\" }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"get_current_weather\",\n        \"description\": \"Get the current weather for a city\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": { \"city\": { \"type\": \"string\", \"description\": \"City name\" } },\n          \"required\": [\"city\"]\n        }\n      }\n    }\n  ]\n}"
+        },
+        "url": "{{gateway_base_url}}/v1/chat/completions"
+      }
+    },
+    {
+      "name": "Responses (Codex CLI)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"model\": \"{{model}}\",\n  \"input\": \"Reply with exactly: OK\"\n}"
+        },
+        "url": "{{gateway_base_url}}/v1/responses"
+      }
+    }
+  ]
+}

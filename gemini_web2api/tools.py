@@ -43,14 +43,68 @@ def _build_tool_choice_instruction(tool_choice, tool_defs: list) -> str:
       - {"type": "function", "function": {"name": "xxx"}}: must call specific tool
     """
     if tool_choice == "none":
-        return "\n\nIMPORTANT: Do NOT call any tools. Respond with text only."
+        return ""
     if tool_choice == "required":
-        return "\n\nIMPORTANT: You MUST call at least one tool. Do not respond with text only."
+        return "\n\nYou must call at least one function now. Output only the tool_call block(s) and nothing else."
     if isinstance(tool_choice, dict):
         fn_name = tool_choice.get("function", {}).get("name", "")
         if fn_name:
-            return f'\n\nIMPORTANT: You MUST call the tool "{fn_name}". Do not call other tools.'
-    return ""
+            return (
+                f'\n\nYou must call the function "{fn_name}" now. '
+                "Output only the tool_call block and nothing else."
+            )
+    return "\n\nOnly call a function when it is needed to answer; otherwise reply normally."
+
+
+def _schema_type(prop: dict) -> str:
+    t = prop.get("type")
+    if isinstance(t, list):
+        t = "|".join(str(x) for x in t if x != "null") or "any"
+    if t == "array":
+        item = prop.get("items")
+        inner = _schema_type(item) if isinstance(item, dict) and item else "any"
+        return f"array<{inner}>"
+    return t or "any"
+
+
+def _format_tool_defs(tool_defs: list) -> str:
+    """Render tool definitions as concise function signatures.
+
+    A short natural-language signature list is followed reliably by the upstream
+    web model, while a raw JSON-schema block often triggers a refusal.
+    """
+    lines = []
+    max_params = 12
+    for fn in tool_defs:
+        name = fn.get("name", "")
+        if not name:
+            continue
+        schema = fn.get("parameters") or {}
+        props = schema.get("properties") if isinstance(schema, dict) else None
+        required = set(schema.get("required") or []) if isinstance(schema, dict) else set()
+        if isinstance(props, dict) and props:
+            params = []
+            for pname, prop in list(props.items())[:max_params]:
+                if not isinstance(prop, dict):
+                    prop = {}
+                opt = "" if pname in required else "?"
+                params.append(f"{pname}{opt}: {_schema_type(prop)}")
+            if len(props) > max_params:
+                params.append("...")
+            sig = f"{name}({', '.join(params)})"
+        else:
+            sig = f"{name}()"
+        desc = " ".join(str(fn.get("description") or "").split())
+        line = f"- {sig}"
+        if desc:
+            line += f" - {desc[:200]}{'...' if len(desc) > 200 else ''}"
+        lines.append(line)
+        if isinstance(props, dict):
+            for pname, prop in list(props.items())[:max_params]:
+                if isinstance(prop, dict) and prop.get("description"):
+                    pdesc = " ".join(str(prop["description"]).split())
+                    lines.append(f"    - {pname}: {pdesc[:120]}{'...' if len(pdesc) > 120 else ''}")
+    return "\n".join(lines)
 
 
 def _decode_data_url(url: str):
@@ -121,11 +175,12 @@ def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> 
         if tool_defs:
             constraint = _build_tool_choice_instruction(tool_choice, tool_defs)
             parts.append(
-                "# Tool Use\n\n"
-                "You can call the following tools. Call format:\n"
-                '```tool_call\n{"name": "func_name", "arguments": {...}}\n```\n'
-                "When calling tools, output ONLY the tool_call block(s).\n\n"
-                f"Available tools:\n{json.dumps(tool_defs, indent=2)}"
+                "When you need live data or actions you may call one of these functions:\n"
+                f"{_format_tool_defs(tool_defs)}\n\n"
+                "To call a function, output a single fenced block in exactly this form and nothing else:\n"
+                '```tool_call\n{"name": "<function_name>", "arguments": {<arguments>}}\n```\n'
+                'After you call a function, its result will be shown to you as "Result from '
+                '<function_name>: <result>". Use that result to answer the user.'
                 f"{constraint}"
             )
 
@@ -149,18 +204,21 @@ def messages_to_prompt(messages: list, tools: list = None, tool_choice=None) -> 
             parts.append(f"[System instruction]: {content}")
         elif role == "assistant":
             if msg.get("tool_calls"):
-                tc_strs = []
+                lines = []
+                if content:
+                    lines.append(str(content))
                 for tc in msg["tool_calls"]:
                     fn = tc.get("function", {})
-                    tc_strs.append(
-                        f'```tool_call\n{{"name": "{fn.get("name")}", '
-                        f'"arguments": {fn.get("arguments", "{}")}}}\n```'
-                    )
-                parts.append(f"[Assistant]: {content or ''}\n" + "\n".join(tc_strs))
+                    args = fn.get("arguments", "{}")
+                    if not isinstance(args, str):
+                        args = json.dumps(args, ensure_ascii=False)
+                    lines.append(f'You called {fn.get("name", "")} with arguments {args}.')
+                parts.append("\n".join(lines))
             else:
                 parts.append(f"[Assistant]: {content}")
         elif role == "tool":
-            parts.append(f"[Tool result for {msg.get('name', '')}]: {content}")
+            name = msg.get("name") or msg.get("tool_call_id") or ""
+            parts.append(f"Result from {name}: {content}")
         else:
             parts.append(content if content else "")
 
@@ -198,21 +256,20 @@ def parse_tool_calls(text: str) -> tuple:
 
 
 def build_tool_prompt(tool_defs: list) -> str:
-    """Build natural tool-use prompt for Gemini Web that avoids prompt-injection detection."""
-    tool_spec = json.dumps(tool_defs, indent=2, ensure_ascii=False)
+    """Build a concise tool-use prompt for Gemini Web.
+
+    A short signature list is followed far more reliably than a raw JSON
+    schema, which the web model often answers with a canned refusal.
+    """
     return (
-        "# Tool Use\n\n"
-        "You can call the following tools to help accomplish tasks. "
-        "These tools connect to the user's local environment and will execute when called.\n\n"
-        "Call format (use this exact format):\n"
+        "When you need live data or actions you may call one of these functions:\n"
+        f"{_format_tool_defs(tool_defs)}\n\n"
+        "To call a function, output a single fenced block in exactly this form and nothing else:\n"
         "```function_call\n"
-        '{"name": "<tool_name>", "args": {<arguments>}}\n'
-        "```\n\n"
-        "When calling tools:\n"
-        "- Output ONLY the function_call block(s), nothing else\n"
-        "- You may call multiple tools with multiple blocks\n"
-        "- After receiving a [Tool result for ...], use that data to answer the user\n\n"
-        f"Available tools:\n{tool_spec}"
+        '{"name": "<function_name>", "args": {<arguments>}}\n'
+        "```\n"
+        'After you call a function, its result will be shown to you as "Result from '
+        '<function_name>: <result>". Use that result to answer the user.'
     )
 
 
@@ -288,12 +345,14 @@ def google_contents_to_prompt(req: dict) -> tuple:
             elif p.get("functionCall"):
                 fc = p["functionCall"]
                 msg_parts.append(
-                    f'```function_call\n{json.dumps({"name": fc["name"], "args": fc.get("args", {})}, ensure_ascii=False)}\n```'
+                    f'You called {fc.get("name", "")} with arguments '
+                    f'{json.dumps(fc.get("args", {}), ensure_ascii=False)}.'
                 )
             elif p.get("functionResponse"):
                 fr = p["functionResponse"]
                 msg_parts.append(
-                    f'[Tool result for {fr.get("name", "")}]: {json.dumps(fr.get("response", {}), ensure_ascii=False)}'
+                    f'Result from {fr.get("name", "")}: '
+                    f'{json.dumps(fr.get("response", {}), ensure_ascii=False)}'
                 )
         text = "\n".join(msg_parts)
         if role == "model":

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "aix-gemini/gemini-3.6-flash",
+  "providers": {
+    "aix-gemini": {
+      "name": "Aix Gemini Gateway",
+      "env": ["GATEWAY_API_KEY", "GATEWAY_API_KEYS"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://YOUR-RENDER-DOMAIN.onrender.com/v1",
+        "apiKey": "{env:GATEWAY_API_KEY}",
+        "headerTimeout": 300000,
+        "chunkTimeout": 300000
+      },
+      "models": {
+        "gemini-3.6-flash": { "name": "Gemini 3.6 Flash (Aix Gateway)" },
+        "gemini-3.7-flash": { "name": "Gemini 3.7 Flash (Aix Gateway)" },
+        "gemini-3.5-flash": { "name": "Gemini 3.5 Flash (Aix Gateway)" },
+        "gemini-3.5-flash-thinking": { "name": "Gemini 3.5 Flash Thinking (Aix Gateway)" },
+        "gemini-3.5-flash-thinking-lite": { "name": "Gemini 3.5 Flash Thinking Lite (Aix Gateway)" },
+        "gemini-3.1-pro": { "name": "Gemini 3.1 Pro (Aix Gateway, needs cookie)" },
+        "gemini-3.1-pro-enhanced": { "name": "Gemini 3.1 Pro Enhanced (Aix Gateway, needs cookie)" },
+        "gemini-auto": { "name": "Gemini Auto (Aix Gateway)" },
+        "gemini-flash-lite": { "name": "Gemini Flash Lite (Aix Gateway)" }
+      }
+    }
+  }
+}
