@@ -129,15 +129,15 @@ Unknown model → HTTP `404`. `@think=0..4` suffix supported.
 
 ## 12. OpenCode integration
 
-**Status: NOT TESTED — needs deployed URL**
+**Status: SCHEMA VALIDATED (OpenCode 1.19.6) — live agent test NOT TESTED (needs deployed URL)**
 
-Config file ready: `examples/opencode.json` (provider `aix-gemini`, `@opencode/ai/providers/openai-compatible`, all 9 models).
+Config file ready: `examples/opencode.json` (provider `aix-gemini`, `@ai-sdk/openai-compatible`, all 9 models). The `provider` (singular) / `npm` / `options` schema was validated with `opencode debug config`; the older `providers`/`package`/`settings` form is silently ignored by OpenCode 1.19.6.
 
 Steps after deploy:
-1. Copy `examples/opencode.json` to your OpenCode config location (or merge the `providers` block into an existing config).
+1. Merge the `provider.aix-gemini` block from `examples/opencode.json` into your OpenCode config (keep existing providers untouched).
 2. Set `baseURL` to `https://<render-url>/v1`.
 3. Export `GATEWAY_API_KEY` (or `GATEWAY_API_KEYS`) with the key from the credentials file.
-4. Run `opencode` and select `aix-gemini/gemini-3.6-flash`.
+4. Run `opencode` and select `aix-gemini/gemini-3.6-flash` in the model picker.
 
 ## 13. External SDK / client examples
 

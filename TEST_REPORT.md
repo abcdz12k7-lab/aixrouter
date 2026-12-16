@@ -32,7 +32,7 @@ upstream, this machine's residential egress — **not** Render):
 | Real streaming chat (`STREAM_OK`, ends `data: [DONE]`) | PASS |
 | Real `POST /v1/responses` (`RESP_OK`, status completed) | PASS |
 | Real tool calling (weather example) | **VERIFIED 2026-12-16 (local gateway, anonymous upstream)** — prompt format reworked to concise function signatures; live turn 1 returned `finish_reason=tool_calls` with parsed `get_current_weather({"city":"Tokyo"})`; live turn 2 with `Result from get_current_weather: {...}` returned an answer using the tool result (21°C sunny). Caveat: the upstream web model occasionally answers a tool prompt with a canned refusal sentence; that surfaces as a normal text reply (`finish_reason=stop`, no tool_calls) and is not retried automatically. |
-| OpenCode / Codex client against this gateway | NOT TESTED (provider config example provided per current docs schema) |
+| OpenCode / Codex client against this gateway | NOT TESTED live — provider config schema validated against OpenCode 1.19.6 (`opencode debug config` resolves `provider.aix-gemini` with `@ai-sdk/openai-compatible`); live agent test needs the deployed URL |
 | Docker image build/run | NOT TESTED — Docker is not installed on this machine; Dockerfile passed static checks (non-root user, `$PORT` CMD, slim base) |
 | Render deployment | NOT TESTED — no GitHub/Render credentials available in this environment; `render.yaml` validated against Render's current Blueprint spec (parsed in tests; `plan: free`, `runtime: python`, `autoDeployTrigger: commit`, `sync: false` secret, `healthCheckPath: /health`) |
 

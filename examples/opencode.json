@@ -1,16 +1,12 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "aix-gemini/gemini-3.6-flash",
-  "providers": {
+  "provider": {
     "aix-gemini": {
+      "npm": "@ai-sdk/openai-compatible",
       "name": "Aix Gemini Gateway",
-      "env": ["GATEWAY_API_KEY", "GATEWAY_API_KEYS"],
-      "package": "@opencode/ai/providers/openai-compatible",
-      "settings": {
+      "options": {
         "baseURL": "https://YOUR-RENDER-DOMAIN.onrender.com/v1",
-        "apiKey": "{env:GATEWAY_API_KEY}",
-        "headerTimeout": 300000,
-        "chunkTimeout": 300000
+        "apiKey": "{env:GATEWAY_API_KEY}"
       },
       "models": {
         "gemini-3.6-flash": { "name": "Gemini 3.6 Flash (Aix Gateway)" },
