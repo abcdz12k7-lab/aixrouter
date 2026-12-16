@@ -1,0 +1,23 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "aix-gemini/gemini-3.5-flash-thinking",
+  "providers": {
+    "aix-gemini": {
+      "name": "Aix Gemini Gateway",
+      "env": ["GATEWAY_API_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://REPLACE-WITH-YOUR-SERVICE.onrender.com/v1",
+        "apiKey": "{env:GATEWAY_API_KEY}"
+      },
+      "models": {
+        "gemini-3.5-flash-thinking": {
+          "name": "Gemini 3.5 Flash Thinking (via Aix Gateway)"
+        },
+        "gemini-3.6-flash": {
+          "name": "Gemini 3.6 Flash (via Aix Gateway)"
+        }
+      }
+    }
+  }
+}

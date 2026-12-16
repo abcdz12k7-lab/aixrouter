@@ -1,17 +1,57 @@
 """HTTP server: OpenAI-compatible API endpoints."""
 import json
+import threading
 import time
 import uuid
 import re
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
+from urllib.parse import urlparse
 
-from .config import CONFIG
-from .models import MODELS, resolve_model
-from .gemini import generate, generate_stream, log
-from .tools import messages_to_prompt, parse_tool_calls, google_contents_to_prompt, parse_google_function_calls
-from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
 from . import __version__
+from .cloud import (
+    RateLimiter,
+    RequestTooLargeError,
+    cors_allow_origin,
+    is_authorized,
+    redact,
+    safe_error_message,
+    strip_query,
+    upstream_error_status,
+)
+from .config import CONFIG
+from .gemini import HAS_HTTPX, generate, generate_stream, log
+from .models import MODELS, resolve_model
+from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
+from .tools import google_contents_to_prompt, messages_to_prompt, parse_google_function_calls, parse_tool_calls
+
+_ERROR_TYPES = {
+    400: ("invalid_request_error", "invalid_request"),
+    401: ("authentication_error", "invalid_api_key"),
+    403: ("permission_error", "insufficient_permissions"),
+    404: ("invalid_request_error", "not_found"),
+    413: ("invalid_request_error", "request_too_large"),
+    429: ("rate_limit_error", "rate_limit_exceeded"),
+    500: ("server_error", "internal_error"),
+    502: ("server_error", "upstream_error"),
+    503: ("server_error", "service_unavailable"),
+    504: ("server_error", "upstream_timeout"),
+}
+
+_GOOGLE_STATUSES = {
+    400: "INVALID_ARGUMENT",
+    401: "UNAUTHENTICATED",
+    403: "PERMISSION_DENIED",
+    404: "NOT_FOUND",
+    413: "INVALID_ARGUMENT",
+    429: "RESOURCE_EXHAUSTED",
+    500: "INTERNAL",
+    502: "UNAVAILABLE",
+    503: "UNAVAILABLE",
+    504: "DEADLINE_EXCEEDED",
+}
+
+_START_TIME = time.monotonic()
 
 
 def _usage(prompt: str, text: str) -> dict:
@@ -44,36 +84,106 @@ def _upload_images(images: list) -> list:
 
 
 class GeminiHandler(BaseHTTPRequestHandler):
+    # HTTP/1.0 (one request per connection): SSE responses have no
+    # Content-Length, so the connection must close at end-of-stream for
+    # clients (and Render's proxy) to detect completion. Upstream
+    # connection reuse is handled by the pooled httpx client instead.
+
     def log_message(self, fmt, *args):
         client_ip = self.client_address[0] if self.client_address else "-"
-        log(f"{client_ip} {fmt % args}")
+        # Strip the query string: ?key=<api-key> must never reach logs.
+        text = fmt % args
+        text = re.sub(r"(\s)(\S+)", lambda m: m.group(1) + strip_query(m.group(2))
+                      if m.group(2).startswith("/") else m.group(0), text)
+        log(f"{client_ip} {redact(text, max_len=500)}")
 
-    def send_json(self, data, status=200):
-        body = json.dumps(data, ensure_ascii=False).encode()
+    # -- response helpers -------------------------------------------------
+
+    def _cors_origin(self):
+        return cors_allow_origin(self.headers.get("Origin", ""),
+                                 CONFIG.get("allowed_origins") or [])
+
+    def _send_cors_headers(self):
+        origin = self._cors_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+
+    def send_json(self, data, status=200, extra_headers=None):
+        try:
+            body = json.dumps(data, ensure_ascii=False).encode()
+        except (TypeError, ValueError):
+            body = b'{"error": {"message": "internal serialization error"}}'
+            status = 500
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._send_cors_headers()
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for name, value in extra_headers.items():
+                self.send_header(name, str(value))
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if getattr(self, "_head_only", False):
+            return
         self.wfile.write(body)
+
+    def _send_error(self, message, status, google=False, extra_headers=None):
+        message = redact(message)
+        if google:
+            body = {"error": {"code": status, "message": message,
+                              "status": _GOOGLE_STATUSES.get(status, "UNKNOWN")}}
+        else:
+            err_type, code = _ERROR_TYPES.get(status, ("server_error", "internal_error"))
+            body = {"error": {"message": message, "type": err_type, "code": code}}
+        self.send_json(body, status, extra_headers=extra_headers)
+
+    def _send_upstream_error(self, exc, google=False):
+        status, message = upstream_error_status(exc)
+        self._send_error(message, status, google=google)
+
+    def _model_error(self, err, google=False):
+        """Map a resolve_model error to 404 (unknown) or 400 (invalid)."""
+        status = 404 if str(err).startswith("Unknown model") else 400
+        self._send_error(err, status, google=google)
 
     def _start_sse(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-Accel-Buffering", "no")
+        self._send_cors_headers()
         self.end_headers()
 
-    def _parse_body(self, body: bytes) -> dict:
+    # -- request helpers --------------------------------------------------
+
+    def _route_path(self):
         try:
-            return json.loads(body)
+            return urlparse(self.path or "/").path or "/"
+        except Exception:
+            return "/"
+
+    def _parse_body(self, body: bytes):
+        """Parse JSON object body; None for invalid/non-object JSON."""
+        try:
+            parsed = json.loads(body)
         except (json.JSONDecodeError, ValueError):
             return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def _max_body_bytes(self):
+        try:
+            return int(CONFIG.get("max_request_bytes") or 2097152)
+        except (TypeError, ValueError):
+            return 2097152
 
     def _read_request_body(self) -> bytes:
+        limit = self._max_body_bytes()
         transfer_encoding = self.headers.get("Transfer-Encoding", "")
         if "chunked" in transfer_encoding.lower():
             chunks = []
+            total = 0
             while True:
                 size_line = self.rfile.readline()
                 if not size_line:
@@ -89,114 +199,233 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         if trailer in (b"\r\n", b"\n", b""):
                             break
                     break
+                total += size
+                if total > limit:
+                    self.close_connection = True
+                    raise RequestTooLargeError("request body too large")
                 chunks.append(self.rfile.read(size))
                 self.rfile.read(2)
             return b"".join(chunks)
 
-        length = int(self.headers.get("Content-Length", 0))
+        raw_length = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_length)
+        except ValueError:
+            raise ValueError("invalid Content-Length")
+        if length < 0:
+            raise ValueError("invalid Content-Length")
+        if length > limit:
+            self.close_connection = True
+            raise RequestTooLargeError("request body too large")
         return self.rfile.read(length) if length else b""
 
     def _authorized(self):
-        keys = CONFIG.get("api_keys") or []
-        if not keys:
-            return True
-        # Authorization: Bearer <key>
-        auth = self.headers.get("Authorization", "")
-        if auth.startswith("Bearer ") and auth[7:] in keys:
-            return True
-        # header keys (OpenAI x-api-key / Google x-goog-api-key)
-        for h in ("x-api-key", "x-goog-api-key"):
-            if self.headers.get(h, "") in keys:
-                return True
-        # query param ?key= (Gemini CLI native style)
-        if "?" in self.path:
-            for pair in self.path.split("?", 1)[1].split("&"):
-                if pair.startswith("key=") and pair[4:] in keys:
-                    return True
-        return False
+        """Backward-compatible boolean wrapper (constant-time compare)."""
+        allowed, fingerprint = is_authorized(self.headers, self.path, CONFIG)
+        self._key_fingerprint = fingerprint
+        return allowed
+
+    def _identity(self):
+        fingerprint = getattr(self, "_key_fingerprint", None)
+        if fingerprint:
+            return f"key:{fingerprint}"
+        ip = self.client_address[0] if self.client_address else "unknown"
+        return f"ip:{ip}"
+
+    def _check_rate_limit(self):
+        limiter = getattr(self.server, "rate_limiter", None)
+        if limiter is None:
+            limiter = self.server.rate_limiter = RateLimiter(
+                CONFIG.get("rate_limit_per_minute") or 0)
+        # Honour a changed limit without recreating buckets.
+        try:
+            limiter.limit = int(CONFIG.get("rate_limit_per_minute") or 0)
+        except (TypeError, ValueError):
+            pass
+        allowed, retry_after = limiter.allow(self._identity())
+        if not allowed:
+            self.send_json(
+                {"error": {"message": "rate limit exceeded",
+                           "type": "rate_limit_error",
+                           "code": "rate_limit_exceeded"}},
+                429, extra_headers={"Retry-After": retry_after})
+        return allowed
+
+    def _acquire_slot(self):
+        semaphore = getattr(self.server, "inflight_semaphore", None)
+        if semaphore is None:
+            try:
+                value = int(CONFIG.get("max_concurrent_requests") or 3)
+            except (TypeError, ValueError):
+                value = 3
+            semaphore = self.server.inflight_semaphore = threading.BoundedSemaphore(
+                max(1, value))
+        if not semaphore.acquire(blocking=False):
+            self._send_error(
+                "service is at maximum concurrency, please retry shortly",
+                503, extra_headers={"Retry-After": 1})
+            return False
+        return True
+
+    def _release_slot(self):
+        semaphore = getattr(self.server, "inflight_semaphore", None)
+        if semaphore is not None:
+            try:
+                semaphore.release()
+            except ValueError:
+                pass
 
     def do_OPTIONS(self):
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "*")
+        origin = self._cors_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers",
+                             "Authorization, Content-Type, x-api-key, x-goog-api-key")
+            self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def do_HEAD(self):
+        self._head_only = True
+        try:
+            self.do_GET()
+        finally:
+            self._head_only = False
 
     def do_GET(self):
         try:
-            if self.path.startswith("/v1") and not self._authorized():
-                self.send_json({"error": {"message": "invalid api key"}}, 401)
+            path = self._route_path()
+            # Public, lightweight routes (no auth, no upstream call).
+            if path == "/health":
+                self.send_json({"status": "healthy"})
                 return
-            if self.path == "/v1/models":
-                self.send_json({"object": "list", "data": [
-                    {"id": n, "object": "model", "created": 1700000000,
-                     "owned_by": "google", "description": c["desc"]}
-                    for n, c in MODELS.items()
-                ]})
-            elif self.path.startswith("/v1beta/models"):
-                self.send_json({"models": [
-                    {"name": f"models/{n}", "displayName": n, "description": c["desc"],
-                     "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
-                    for n, c in MODELS.items()
-                ]})
-            elif self.path == "/":
-                self.send_json({"status": "ok", "version": __version__, "models": list(MODELS.keys())})
-            else:
-                self.send_json({"error": "not found"}, 404)
+            if path == "/ready":
+                self.send_json({
+                    "status": "ready",
+                    "version": __version__,
+                    "checks": {
+                        "streaming": "httpx" if HAS_HTTPX else "buffered",
+                        "tool_calling": bool(CONFIG.get("enable_tool_calling", True)),
+                    },
+                    "uptime_sec": int(time.monotonic() - _START_TIME),
+                })
+                return
+            if path == "/":
+                self.send_json({
+                    "name": CONFIG.get("app_name") or "Aix Gemini Gateway",
+                    "status": "running",
+                    "version": __version__,
+                })
+                return
+            if path.startswith("/v1"):
+                if not self._authorized():
+                    self._send_error("invalid api key", 401,
+                                     google=path.startswith("/v1beta"))
+                    return
+                if not self._check_rate_limit():
+                    return
+                if path == "/v1/models":
+                    self.send_json({"object": "list", "data": [
+                        {"id": n, "object": "model", "created": 1700000000,
+                         "owned_by": "google", "description": c["desc"]}
+                        for n, c in MODELS.items()
+                    ]})
+                elif path.startswith("/v1beta/models"):
+                    self.send_json({"models": [
+                        {"name": f"models/{n}", "displayName": n, "description": c["desc"],
+                         "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
+                        for n, c in MODELS.items()
+                    ]})
+                else:
+                    self._send_error("not found", 404,
+                                     google=path.startswith("/v1beta"))
+                return
+            self._send_error("not found", 404)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
     def do_POST(self):
+        slot_acquired = False
         try:
-            if self.path.startswith("/v1") and not self._authorized():
-                self.send_json({"error": {"message": "invalid api key"}}, 401)
+            path = self._route_path()
+            is_google = path.startswith("/v1beta")
+            if path.startswith("/v1"):
+                if not self._authorized():
+                    self._send_error("invalid api key", 401, google=is_google)
+                    return
+                if not self._check_rate_limit():
+                    return
+            if path in ("/v1/chat/completions", "/v1/responses") \
+                    or ":generateContent" in path:
+                if not self._acquire_slot():
+                    return
+                slot_acquired = True
+            try:
+                body = self._read_request_body()
+            except RequestTooLargeError:
+                self._send_error("request body too large", 413, google=is_google)
                 return
-            body = self._read_request_body()
-            if self.path == "/v1/chat/completions":
+            except ValueError as e:
+                self._send_error(safe_error_message(e, "invalid request body"),
+                                 400, google=is_google)
+                return
+            if path == "/v1/chat/completions":
                 self._handle_chat(body)
-            elif self.path == "/v1/responses":
+            elif path == "/v1/responses":
                 self._handle_responses(body)
-            elif ":streamGenerateContent" in self.path:
+            elif ":streamGenerateContent" in path:
                 self._handle_google_generate(body, stream=True)
-            elif ":generateContent" in self.path:
+            elif ":generateContent" in path:
                 self._handle_google_generate(body, stream=False)
             else:
-                self.send_json({"error": "not found"}, 404)
+                self._send_error("not found", 404, google=is_google)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:
-            log(f"POST error: {e}")
+            log(f"POST error: {type(e).__name__}")
             try:
-                self.send_json({"error": {"message": str(e)}}, 500)
-            except:
+                self._send_error("internal server error", 500)
+            except Exception:
                 pass
+        finally:
+            if slot_acquired:
+                self._release_slot()
 
     # ─── /v1/chat/completions ─────────────────────────────────────────────────
 
     def _handle_chat(self, body: bytes):
         req = self._parse_body(body)
         if req is None:
-            self.send_json({"error": {"message": "invalid JSON"}}, 400)
+            self._send_error("invalid JSON", 400)
             return
         model_name, model_id, think_mode, err, extra_fields = resolve_model(
             req.get("model", CONFIG["default_model"]))
         if err:
-            self.send_json({"error": {"message": err}}, 400)
+            self._model_error(err)
+            return
+        if "messages" in req and not isinstance(req.get("messages"), list):
+            self._send_error("messages must be a list", 400)
             return
 
-        tools = req.get("tools")
+        tools = req.get("tools") if CONFIG.get("enable_tool_calling", True) else None
         tool_choice = req.get("tool_choice", "auto")
         prompt, images = messages_to_prompt(req.get("messages", []), tools, tool_choice)
         if not prompt.strip():
-            self.send_json({"error": {"message": "empty prompt"}}, 400)
+            self._send_error("empty prompt", 400)
             return
 
-        stream = req.get("stream", False)
+        stream = bool(req.get("stream", False))
+        if stream and not CONFIG.get("enable_streaming", True):
+            self._send_error("streaming is disabled on this gateway", 400)
+            return
         cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         try:
             file_refs = _upload_images(images)
         except RuntimeError as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+            self._send_upstream_error(e)
             return
 
         if stream and (not tools or tool_choice == "none"):
@@ -228,13 +457,13 @@ class GeminiHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:
-                log(f"Stream error: {e}")
+                log(f"Stream error: {type(e).__name__}")
             return
 
         try:
             text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
         except Exception as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+            self._send_upstream_error(e)
             return
 
         tool_calls = None
@@ -266,16 +495,19 @@ class GeminiHandler(BaseHTTPRequestHandler):
     def _handle_responses(self, body: bytes):
         req = self._parse_body(body)
         if req is None:
-            self.send_json({"error": {"message": "invalid JSON"}}, 400)
+            self._send_error("invalid JSON", 400)
             return
         model_name, model_id, think_mode, err, extra_fields = resolve_model(
             req.get("model", CONFIG["default_model"]))
         if err:
-            self.send_json({"error": {"message": err}}, 400)
+            self._model_error(err)
+            return
+        if req.get("stream") and not CONFIG.get("enable_streaming", True):
+            self._send_error("streaming is disabled on this gateway", 400)
             return
 
         input_items = req.get("input", [])
-        tools = req.get("tools")
+        tools = req.get("tools") if CONFIG.get("enable_tool_calling", True) else None
         messages = []
         if req.get("instructions"):
             messages.append({"role": "system", "content": req["instructions"]})
@@ -320,14 +552,14 @@ class GeminiHandler(BaseHTTPRequestHandler):
         tool_choice = req.get("tool_choice", "auto")
         prompt, images = messages_to_prompt(messages, tools, tool_choice)
         if not prompt.strip():
-            self.send_json({"error": {"message": "empty input"}}, 400)
+            self._send_error("empty input", 400)
             return
 
         try:
             file_refs = _upload_images(images)
             text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
         except Exception as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+            self._send_upstream_error(e)
             return
 
         tool_calls = None
@@ -490,27 +722,33 @@ class GeminiHandler(BaseHTTPRequestHandler):
     def _handle_google_generate(self, body: bytes, stream: bool):
         req = self._parse_body(body)
         if req is None:
-            self.send_json({"error": {"message": "invalid JSON"}}, 400)
+            self._send_error("invalid JSON", 400, google=True)
             return
-        m = re.match(r'/v1beta/models/([^:?]+)', self.path)
+        if stream and not CONFIG.get("enable_streaming", True):
+            self._send_error("streaming is disabled on this gateway", 400, google=True)
+            return
+        route_path = self._route_path()
+        m = re.match(r'/v1beta/models/([^:?]+)', route_path)
         model_name = m.group(1) if m else CONFIG["default_model"]
         model_name, model_id, think_mode, err, extra_fields = resolve_model(model_name)
         if err:
-            self.send_json({"error": {"message": err}}, 400)
+            self._model_error(err, google=True)
             return
 
-        tool_config = req.get("toolConfig", {})
-        fc_mode = tool_config.get("functionCallingConfig", {}).get("mode", "AUTO")
-        has_tools = bool(req.get("tools")) and fc_mode != "NONE"
+        tool_config = req.get("toolConfig", {}) or {}
+        fc_mode = tool_config.get("functionCallingConfig", {}).get("mode", "AUTO") \
+            if isinstance(tool_config, dict) else "AUTO"
+        has_tools = bool(req.get("tools")) and fc_mode != "NONE" \
+            and CONFIG.get("enable_tool_calling", True)
         prompt, images = google_contents_to_prompt(req)
         if not prompt.strip():
-            self.send_json({"error": {"message": "empty content"}}, 400)
+            self._send_error("empty content", 400, google=True)
             return
 
         try:
             file_refs = _upload_images(images)
         except RuntimeError as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+            self._send_upstream_error(e, google=True)
             return
         log(f"Google API: model={model_name} stream={stream} tools={has_tools} prompt_len={len(prompt)}")
 
@@ -542,17 +780,20 @@ class GeminiHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:
-                log(f"Google stream error: {e}")
+                log(f"Google stream error: {type(e).__name__}")
             return
 
         try:
             text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
         except Exception as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
+            self._send_upstream_error(e, google=True)
             return
 
         if not text:
+            # Never fabricate a successful answer for a failed inference.
             log("Warning: empty response from Gemini")
+            self._send_error("upstream returned an empty response", 502, google=True)
+            return
 
         response_parts = []
         if has_tools and text:
@@ -565,7 +806,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
             else:
                 response_parts.append({"text": text})
         else:
-            response_parts.append({"text": text or "I apologize, but I was unable to generate a response. Please try again."})
+            response_parts.append({"text": text})
 
         candidate = {
             "content": {"parts": response_parts, "role": "model"},
@@ -594,3 +835,18 @@ class GeminiHandler(BaseHTTPRequestHandler):
 class ThreadedServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
+
+    def __init__(self, server_address, handler_class, bind_and_activate=True):
+        try:
+            concurrent = int(CONFIG.get("max_concurrent_requests") or 3)
+        except (TypeError, ValueError):
+            concurrent = 3
+        self.inflight_semaphore = threading.BoundedSemaphore(max(1, concurrent))
+        try:
+            rate = int(CONFIG.get("rate_limit_per_minute") or 0)
+        except (TypeError, ValueError):
+            rate = 0
+        self.rate_limiter = RateLimiter(rate)
+        super().__init__(server_address, handler_class,
+                         bind_and_activate=bind_and_activate)

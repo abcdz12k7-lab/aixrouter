@@ -1,9 +1,26 @@
 .git
+.github
 .idea
+.vscode
 .venv
+venv
 __pycache__
-*.pyc
+*.py[cod]
+.pytest_cache
+# Secrets / local state -- never baked into the image
+.env
+.env.*
+!.env.example
 config.json
 cookie.txt
 cookie.json
-.env
+gemini-auth.json
+token
+*.log
+*.db
+# Not needed at runtime
+cloudflare
+gemini-cookie-sync-extension
+screenshots
+logo.png
+*.zip

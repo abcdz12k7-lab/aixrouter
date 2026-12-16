@@ -1,305 +1,181 @@
-# gemini-web2api
+# Aix Gemini Gateway
 
 <p align="center">
   <img src="logo.png" width="200" alt="gemini-web2api logo">
 </p>
 
-[中文文档](README_CN.md)
+A secure, cloud-deployable, OpenAI-compatible API gateway for Gemini,
+built on the open-source [gemini-web2api](https://github.com/Sophomoresty/gemini-web2api)
+project and packaged for one-click deployment on [Render](https://render.com).
 
-Convert Google Gemini's web interface into an OpenAI-compatible API. Zero cost, cross-platform, single file.
+> Upstream: `Sophomoresty/gemini-web2api` @ `2bb988bfcbb82a7fab5d2c99aa5560ff40d64f7e`
+> Licence: MIT (see [LICENSE](LICENSE) — upstream notice preserved).
+> The verbatim upstream README is kept as [README.upstream.md](README.upstream.md).
+> This project is not affiliated with Google. Using Gemini's web interface
+> through automation may be restricted or blocked by Google at any time;
+> honourable use is your responsibility (see [SECURITY.md](SECURITY.md)).
 
-## Features
+After deployment your own computer does **not** need to stay on. Any
+OpenAI-compatible client can use the public HTTPS URL with your gateway key:
 
-- **Optional API Keys**: no auth when `api_keys` is empty, OpenAI-style Bearer auth when configured
-- **OpenAI Compatible**: Drop-in replacement for `/v1/chat/completions` and `/v1/models`
-- **Tool Calling**: Full function calling support (OpenAI format)
-- **Multiple Models**: Flash (3.6), Extended Thinking (20k+ char output), Pro, Auto, Lite
-- **Thinking Depth**: Adjustable via `@think=N` suffix (0=deepest, 4=shallowest)
-- **Web Search**: Built-in internet access (Gemini's native search)
-- **Cross-Platform**: Pure Python, single optional dependency (`httpx` for streaming)
-- **Streaming**: SSE streaming support via `httpx`
-- **Codex CLI**: Responses API (`/v1/responses`) for OpenAI Codex integration
-- **Gemini CLI**: Google native API (`/v1beta/models`) for Gemini CLI compatibility
-
-## Quick Start
-
-```bash
-pip install httpx
-python gemini_web2api.py
+```
+Base URL:  https://<your-service>.onrender.com/v1
+API Key:   sk-aix-<your-secure-gateway-key>
+Model:     gemini-3.5-flash-thinking
 ```
 
-Server starts at `http://localhost:8081/v1`.
+## What changed vs upstream
 
-## Client Configuration
+| Area | Upstream | Aix Gemini Gateway |
+|---|---|---|
+| Entry point | Duplicated single file + package (diverged) | One canonical package (`gemini_web2api/`); `gemini_web2api.py` is a launcher, `python -m gemini_web2api` equivalent |
+| Port binding | `8081` / `--port` | `--port` > `$PORT` > config > `8081`; binds `0.0.0.0` |
+| Auth | Optional if `api_keys` empty | Mandatory in production: constant-time Bearer/`x-api-key`/`?key=` checks on **all** `/v1*` routes; startup fails without a key |
+| Health | `GET /` only | Public `GET /health`, `GET /ready`, `GET /` service info |
+| Limits | Unbounded threads/body | Per-key rate limit, max concurrency, max body size, upstream timeouts + bounded exponential-backoff retries (no retry after a partial stream or a definitive upstream rejection) |
+| CORS | `Access-Control-Allow-Origin: *` always | Deny by default; only `ALLOWED_ORIGINS` you configure |
+| Errors | Ad-hoc shapes, raw exception text | OpenAI/Google-shaped, sanitised errors (400/401/403/404/413/429/500/502/503/504); unknown models → 404 instead of silently serving Flash |
+| Deploy | Local `python gemini_web2api.py` | `render.yaml` Blueprint, hardened non-root `Dockerfile`, `.env.example`, deployment/testing/client docs |
+| Logging | Request line incl. `?key=` | Query strings and secrets redacted; prompt contents never logged (lengths only) |
 
-### Cherry Studio / ChatBox / any OpenAI client
+Feature behaviour (Gemini web protocol conversion, streaming, tool-call
+parsing, Responses API, Google-native `/v1beta` routes, multimodal image
+input) is preserved from upstream — nothing is mocked in the server itself.
 
-| Field | Value |
-|-------|-------|
-| Base URL | `http://localhost:8081/v1` |
-| API Key | any `api_keys` value from `config.json`; anything if not configured |
-| Model | `gemini-3.5-flash-thinking` |
+## Quick start — Render (recommended)
 
-### curl
+1. Push this repo to **your own** GitHub repository (see [DEPLOYMENT.md](DEPLOYMENT.md) for exact steps).
+2. Generate a key: `python scripts/generate_api_key.py`
+3. Render → New → Blueprint → connect the repo → paste the key when prompted.
+4. Wait for deploy, open `https://<service>.onrender.com/health`, then run:
+   `python scripts/live_test.py` with `GATEWAY_BASE_URL` / `GATEWAY_API_KEY` set.
 
-#### bash / macOS / Linux
+Full beginner guide (24 steps, incl. PowerShell): **[DEPLOYMENT.md](DEPLOYMENT.md)**.
+API reference: **[API_DOCUMENTATION.md](API_DOCUMENTATION.md)**.
+Security model: **[SECURITY.md](SECURITY.md)**.
 
-```bash
-curl http://localhost:8081/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer sk-your-key" \
-  -d '{"model":"gemini-3.5-flash","messages":[{"role":"user","content":"Hello!"}]}'
-```
-
-#### PowerShell (Windows)
+## Quick start — local development
 
 ```powershell
-curl.exe --% http://127.0.0.1:8081/v1/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer sk-your-key" -d "{\"model\":\"gemini-3.5-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}]}"
+pip install -r requirements.txt
+$env:GATEWAY_API_KEYS = (python scripts/generate_api_key.py)
+$env:REQUIRE_API_KEY = "true"
+python -u gemini_web2api.py --port 8081
+# Base URL: http://localhost:8081/v1
 ```
 
-> Note: On Windows PowerShell, use `curl.exe` and `--%` so PowerShell does not reinterpret JSON quoting or curl options.
+Without `REQUIRE_API_KEY`/`APP_ENV=production` and without keys,
+local development runs unauthenticated (upstream behaviour) — never
+expose such an instance to a network.
 
-### OpenAI Python SDK
+## Client configuration
 
-```python
-from openai import OpenAI
-client = OpenAI(base_url="http://localhost:8081/v1", api_key="sk-your-key")
-resp = client.chat.completions.create(
-    model="gemini-3.5-flash-thinking",
-    messages=[{"role": "user", "content": "Explain quantum computing"}]
-)
-print(resp.choices[0].message.content)
-```
+| Field | Value |
+|---|---|
+| Base URL | `https://<your-service>.onrender.com/v1` |
+| API Key | your `sk-aix-...` gateway key |
+| Model | e.g. `gemini-3.5-flash-thinking` |
 
-### Gemini CLI
+Examples: [Python](examples/python_example.py) ·
+[Node.js](examples/node_example.js) · [TypeScript](examples/typescript_example.ts) ·
+[curl](examples/curl_example.sh) · [PowerShell](examples/powershell_example.ps1) ·
+[OpenCode provider](examples/opencode.json.example)
+
+## Available models (verified against upstream source)
+
+| Model | Notes |
+|---|---|
+| `gemini-3.7-flash` | Latest Flash naming in upstream |
+| `gemini-3.6-flash` | All-around model |
+| `gemini-3.5-flash` | **Alias** of `gemini-3.6-flash` (same backend) |
+| `gemini-3.5-flash-thinking` | Extended thinking, longest output |
+| `gemini-3.5-flash-thinking-lite` | Adaptive thinking depth |
+| `gemini-3.1-pro` | ⚠ Needs a Gemini Advanced cookie for real Pro routing; anonymous calls fall back to Flash upstream — the gateway cannot verify which backend answered |
+| `gemini-3.1-pro-enhanced` | ⚠ Experimental Pro variant, same cookie caveat |
+| `gemini-auto` | Auto model selection |
+| `gemini-flash-lite` | Lightweight/fast |
+
+Thinking depth: append `@think=0` (deepest) … `@think=4` (shallowest),
+e.g. `gemini-3.5-flash-thinking@think=2`. Unknown model IDs return `404`;
+they are never silently substituted. Usage is **not** unlimited — upstream
+throttling, plan limits, and your gateway rate limit all apply.
+
+## Docker (alternative to Render's Python runtime)
 
 ```bash
-export GEMINI_API_KEY=none
-export GOOGLE_GEMINI_BASE_URL=http://localhost:8081
-gemini
+docker build -t aix-gemini-gateway .
+docker run -d --name aix-gemini-gateway -p 8081:8081 \
+  -e GATEWAY_API_KEYS=sk-aix-... \
+  -e APP_ENV=production -e REQUIRE_API_KEY=true \
+  aix-gemini-gateway
+# or: cp .env.example .env  (set a real key) && docker compose -f docker-compose.local.yml up -d --build
 ```
 
-Supports Google native API endpoints:
-- `GET /v1beta/models` — list models
-- `POST /v1beta/models/{model}:generateContent` — non-streaming
-- `POST /v1beta/models/{model}:streamGenerateContent` — streaming (SSE)
-
-## Available Models
-
-| Model | Description | Output |
-|-------|-------------|--------|
-| `gemini-3.6-flash` | All-around model (latest) | ~12k chars |
-| `gemini-3.5-flash` | Alias for gemini-3.6-flash | ~12k chars |
-| `gemini-3.5-flash-thinking` | Extended thinking, longest output | **~20k chars** |
-| `gemini-3.5-flash-thinking-lite` | Adaptive thinking depth | ~15k chars |
-| `gemini-3.1-pro` | Advanced math & code (needs cookie) | ~12k chars |
-| `gemini-auto` | Auto model selection | varies |
-| `gemini-flash-lite` | Fastest answers, lightweight | ~10k chars |
-
-### Thinking Depth
-
-Append `@think=N` to any model name:
-
-```
-gemini-3.5-flash-thinking@think=0   # deepest (default)
-gemini-3.5-flash-thinking@think=2   # medium
-gemini-3.5-flash-thinking@think=4   # shallowest
-```
-
-## Optional: Cookie for Pro
-
-Anonymous access works for all models, but `gemini-3.1-pro` routes to Flash without authentication. To get real Pro routing, you need a **Gemini Advanced (paid subscription)** account cookie:
-
-```bash
-python gemini_web2api.py --cookie-file cookie.txt
-```
-
-### How to get cookies
-
-1. Open Chrome, go to [gemini.google.com](https://gemini.google.com) and sign in with a **Gemini Advanced** Google account
-2. Open DevTools (F12) → Application → Cookies → `https://gemini.google.com`
-3. Copy these cookie values: `SID`, `HSID`, `SSID`, `APISID`, `SAPISID`, `__Secure-1PSID`
-4. Create `cookie.txt` in this format:
-
-```
-SID=your_sid_value; HSID=your_hsid_value; SSID=your_ssid_value; APISID=your_apisid_value; SAPISID=your_sapisid_value; __Secure-1PSID=your_1psid_value
-```
-
-Or use the JSON format:
-```json
-{"cookie": "SID=xxx; HSID=xxx; SSID=xxx; APISID=xxx; SAPISID=xxx; __Secure-1PSID=xxx", "sapisid": "your_sapisid_value"}
-```
-
-**Alternative (browser extension)**: Use any "Export Cookies" extension to export cookies for `gemini.google.com` in Netscape format, then convert to the single-line format above.
-
-### Authenticated account path and XSRF token
-
-If the signed-in Gemini page URL contains an account index, such as:
-
-```
-https://gemini.google.com/u/1/app/...
-```
-
-set `auth_user` to that index. Authenticated web requests may also require the page XSRF token. In the rendered Gemini page source, this token is exposed as `SNlM0e`; pass it as `xsrf_token` in `config.json`. The server sends it as the `at` form field.
-
-Example:
-
-```json
-{
-  "cookie_file": "/app/cookie.txt",
-  "auth_user": "1",
-  "xsrf_token": "AOOh0P...",
-  "gemini_bl": "boq_assistant-bard-web-server_YYYYMMDD.xx_p0"
-}
-```
-
-If authenticated requests return HTTP 400 with an `xsrf` error, refresh Gemini Web, update `xsrf_token`, and make sure `auth_user` matches the `/u/<index>/` part of the browser URL.
-
-Pro routing requires **Gemini Advanced** (paid subscription). A free Google account cookie will authenticate but silently fall back to Flash.
+The image runs as non-root `appuser`, reads `$PORT`, and contains no
+secrets (`config.json`/cookies/`.env` are docker-ignored).
 
 ## Configuration
 
-Create `config.json` in the same directory:
+Environment variables win over `config.json`; CLI `--port`/`--host`
+win over both. Full template: [.env.example](.env.example).
 
-```json
-{
-  "port": 8081,
-  "host": "0.0.0.0",
-  "retry_attempts": 3,
-  "retry_delay_sec": 2,
-  "request_timeout_sec": 180,
-  "gemini_bl": "boq_assistant-bard-web-server_20260716.08_p0",
-  "auth_user": null,
-  "xsrf_token": null,
-  "api_keys": ["sk-your-key"],
-  "cookie_file": null,
-  "proxy": null,
-  "log_requests": true,
-  "temporary_chats": false
-}
-```
+| Variable | Default | Meaning |
+|---|---|---|
+| `APP_NAME` | `Aix Gemini Gateway` | Display name at `GET /` |
+| `APP_ENV` | `development` | `production` ⇒ auth required |
+| `HOST` / `PORT` | `0.0.0.0` / `8081` | Bind address (Render injects `PORT`) |
+| `GATEWAY_API_KEYS` | — | Comma-separated `sk-aix-...` keys (rotation supported) |
+| `REQUIRE_API_KEY` | auto | `true` ⇒ reject unauthenticated `/v1*` |
+| `LOG_LEVEL` | `INFO` | `WARNING`+ suppresses request logs |
+| `REQUEST_TIMEOUT` | `120`* | Upstream timeout seconds |
+| `MAX_RETRIES` | `2`* | Extra attempts after the first (total = N+1) |
+| `MAX_CONCURRENT_REQUESTS` | `3` | In-flight inference cap → `503` beyond it |
+| `RATE_LIMIT_PER_MINUTE` | `30` | Per-key sliding-window limit → `429` (`0` = off) |
+| `MAX_REQUEST_BYTES` | `2097152` | Body cap → `413` |
+| `ALLOWED_ORIGINS` | *(empty = CORS off)* | Trusted browser origins |
+| `ENABLE_STREAMING` / `ENABLE_TOOL_CALLING` | `true` | Feature switches |
 
-Set `temporary_chats` to `true` to use Gemini Web temporary chats instead of
-persisting conversations to the account history.
+\* Render blueprint defaults; code defaults preserve upstream config values.
 
-When `api_keys` is `[]`, authentication is disabled. When one or more keys are set, `/v1/*` endpoints require `Authorization: Bearer <key>` or `x-api-key: <key>`.
+`config.json` (local only, git-ignored) still supports upstream fields
+(`gemini_bl`, `auth_user`, `xsrf_token`, `cookie_file`, `proxy`,
+`temporary_chats`, …). **Do not upload personal Google session cookies to
+cloud hosting** — the cloud deployment is intentionally anonymous-mode;
+Pro routing requires a paid-subscription cookie and is a local/self-hosted
+option only (see upstream README section in [README.upstream.md](README.upstream.md)).
 
-## Docker
+## Endpoints
 
-```bash
-cp config.example.json config.json
-docker build -t gemini-web2api .
-docker run -d --name gemini-web2api -p 8081:8081 -v ./config.json:/app/config.json gemini-web2api
-```
+`GET /` · `GET /health` · `GET /ready` (public) —
+`GET /v1/models` · `POST /v1/chat/completions` · `POST /v1/responses` ·
+`GET /v1beta/models` · `POST /v1beta/models/{model}:generateContent` ·
+`POST /v1beta/models/{model}:streamGenerateContent` (auth required).
+Details: [API_DOCUMENTATION.md](API_DOCUMENTATION.md).
 
-Or use Docker Compose:
-
-```bash
-cp config.example.json config.json
-docker compose up -d
-```
-
-To mount a cookie file:
+## Tests
 
 ```bash
-docker run -d --name gemini-web2api -p 8081:8081 -v ./config.json:/app/config.json -v ./cookie.txt:/app/cookie.txt gemini-web2api
+pip install -r requirements.txt pytest
+python -m pytest tests/ -q
+python scripts/live_test.py   # real inference against your deployment
 ```
 
-Set `"cookie_file": "/app/cookie.txt"` in `config.json`.
+## Limitations (inherited from upstream — read before deploying)
 
-> **Note**: If you get empty responses (`content: null`) with Docker's default bridge network, switch to host networking: `docker run --network host ...` or add `network_mode: host` in your compose file. This is caused by Gemini's upstream rejecting requests from certain Docker NAT IP ranges.
+- Depends on Google's Gemini **web** endpoint: Google may throttle, change
+  the protocol, or reject cloud/datacenter IPs. A deployed instance can
+  therefore be `BLOCKED` upstream even when the gateway itself is healthy —
+  `scripts/live_test.py` reports the real outcome.
+- `gemini-3.1-pro*` without a paid-subscription cookie falls back to Flash
+  upstream; it is not verified Pro output.
+- Multi-turn context is simulated by including history in the prompt
+  (each upstream call is independent).
+- Image upload may require a cookie.
+- Render **Free** instances sleep when idle and spin up slowly; see
+  [DEPLOYMENT.md](DEPLOYMENT.md) §24 for the legitimate always-on option.
+  No keep-alive pinging tricks are used or recommended.
 
-## Proxy
+## Licence
 
-If you cannot access `gemini.google.com` directly (connection timeout), configure a proxy:
-
-**Method 1: CLI argument**
-```bash
-python gemini_web2api.py --proxy http://127.0.0.1:7890
-```
-
-**Method 2: config.json**
-```json
-{"proxy": "http://127.0.0.1:7890"}
-```
-
-**Method 3: Environment variable** (auto-detected)
-```bash
-export HTTPS_PROXY=http://127.0.0.1:7890
-python gemini_web2api.py
-```
-
-Works with Clash, V2Ray, Shadowsocks, or any HTTP proxy.
-
-## Tool Calling
-
-```python
-resp = client.chat.completions.create(
-    model="gemini-3.5-flash",
-    messages=[{"role": "user", "content": "What's the weather in Tokyo?"}],
-    tools=[{
-        "type": "function",
-        "function": {
-            "name": "get_weather",
-            "description": "Get weather for a city",
-            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
-        }
-    }]
-)
-```
-
-## Image Input
-
-OpenAI-style multimodal messages are supported for Chat Completions and the
-Responses API. Use either HTTP(S) image URLs or base64 data URLs:
-
-```python
-resp = client.chat.completions.create(
-    model="gemini-3.6-flash",
-    messages=[{
-        "role": "user",
-        "content": [
-            {"type": "text", "text": "Describe this image"},
-            {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}
-        ]
-    }]
-)
-```
-
-## Limitations
-
-- **Image upload may require cookies**: Multimodal input uses Gemini Web's image upload endpoint. If anonymous upload fails, configure a Gemini cookie.
-- **Not real Pro/Ultra**: Without a paid subscription cookie, `gemini-3.1-pro` routes to the same Flash model. The "Pro" label is a UI preference, not a backend model switch.
-- **Single-turn only**: Each request is an independent conversation. Multi-turn context is simulated by including previous messages in the prompt.
-- **Rate limits**: Google may throttle high-frequency requests. The server retries automatically but sustained heavy use may be blocked.
-
-## Requirements
-
-- Python 3.8+
-- `httpx` (`pip install httpx`) — used for streaming requests
-- Network access to `gemini.google.com` (proxy/VPN may be needed in some regions)
-
-## How It Works
-
-This tool reverse-engineers Google Gemini's web StreamGenerate protocol. It sends requests to the same endpoint that the Gemini web app uses, converting between OpenAI's API format and Gemini's internal protobuf-like format.
-
-The model selection is controlled by field `[79]` in the request payload, mapped from Gemini's frontend JavaScript source (`MODE_CATEGORY` enum).
-
-## Acknowledgments
-
-- Inspired by the open-source API proxy ecosystem
-
-## License
-
-MIT
-
----
-
-## 致谢
-
-本项目的开发 agent 能力由 [GenericAgent](https://github.com/lsdefine/GenericAgent) 提供。
-
-### 🚩 友情链接
-
-[![GenericAgent](https://img.shields.io/badge/Agent_Framework-GenericAgent-orange?style=for-the-badge&logo=github)](https://github.com/lsdefine/GenericAgent)
-[![LinuxDo](https://img.shields.io/badge/社区-LinuxDo-blue?style=for-the-badge)](https://linux.do/)
+MIT — see [LICENSE](LICENSE). Copyright (c) 2026 upstream authors.
+Redistribution must include the copyright/permission notice.

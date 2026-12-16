@@ -1,0 +1,56 @@
+# Aix Gemini Gateway -- Render Blueprint
+# Docs: https://render.com/docs/blueprint-spec
+#
+# Deploy: Render Dashboard -> New -> Blueprint -> connect this repo.
+# You will be prompted for GATEWAY_API_KEYS (sync: false) -- paste a key
+# generated with:  python scripts/generate_api_key.py
+# Never put a real key in this file.
+#
+# Alternative (Docker instead of the native Python runtime): in the
+# Render dashboard create the web service manually with Runtime=Docker
+# and the repo Dockerfile; the same environment variables apply, and
+# the image CMD already reads $PORT. Do not create both services.
+services:
+  - type: web
+    name: aix-gemini-gateway
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -u gemini_web2api.py --port $PORT
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      - key: APP_NAME
+        value: Aix Gemini Gateway
+      - key: APP_ENV
+        value: production
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: REQUIRE_API_KEY
+        value: "true"
+      # Secret: prompted for in the Render dashboard at setup, stored
+      # only in Render (never in git). Comma-separate multiple keys
+      # for rotation, e.g. sk-aix-old...,sk-aix-new...
+      - key: GATEWAY_API_KEYS
+        sync: false
+      - key: LOG_LEVEL
+        value: INFO
+      - key: REQUEST_TIMEOUT
+        value: "120"
+      - key: MAX_RETRIES
+        value: "2"
+      - key: MAX_CONCURRENT_REQUESTS
+        value: "3"
+      - key: RATE_LIMIT_PER_MINUTE
+        value: "30"
+      - key: MAX_REQUEST_BYTES
+        value: "2097152"
+      # Empty = CORS disabled (deny by default). Set only trusted
+      # browser origins, comma-separated, if a web client needs CORS.
+      - key: ALLOWED_ORIGINS
+        value: ""
+      - key: ENABLE_STREAMING
+        value: "true"
+      - key: ENABLE_TOOL_CALLING
+        value: "true"
+    # HOST and PORT are provided automatically by Render -- do not set.

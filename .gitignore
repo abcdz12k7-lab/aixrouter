@@ -1,9 +1,18 @@
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+# Local configuration and secrets -- never commit
 config.json
 cookie.txt
 cookie.json
-.env
-.idea
-.DS_Store
 gemini-auth.json
+.env
+.env.local
+token
+*.log
+*.db
+*.zip
+.idea/
+.DS_Store

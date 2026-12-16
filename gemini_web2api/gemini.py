@@ -41,8 +41,61 @@ def _get_httpx_client():
     if _httpx_client is None and HAS_HTTPX:
         proxy = CONFIG.get("proxy")
         transport = httpx.HTTPTransport(proxy=proxy) if proxy else None
-        _httpx_client = httpx.Client(transport=transport, timeout=CONFIG["request_timeout_sec"], verify=True)
+        # Bounded connect timeout so a dead upstream cannot hang startup
+        # or a request indefinitely; TLS verification stays enabled.
+        timeout_sec = float(CONFIG["request_timeout_sec"])
+        timeout = httpx.Timeout(timeout_sec, connect=min(10.0, timeout_sec))
+        _httpx_client = httpx.Client(transport=transport, timeout=timeout, verify=True)
     return _httpx_client
+
+
+def _is_bard_rejection(exc) -> bool:
+    return "BardErrorInfo" in str(exc)
+
+
+def _http_status_of(exc):
+    """HTTP status code carried by urllib/httpx exceptions, else None."""
+    code = getattr(exc, "code", None)  # urllib.error.HTTPError
+    if isinstance(code, int):
+        return code
+    response = getattr(exc, "response", None)  # httpx.HTTPStatusError
+    status = getattr(response, "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def _retry_delay_sec(attempt: int, exc) -> float:
+    """Exponential backoff, honouring upstream Retry-After (bounded)."""
+    base = float(CONFIG.get("retry_delay_sec", 2) or 2)
+    delay = min(base * (2 ** attempt), 30.0)
+    retry_after = None
+    headers = getattr(exc, "headers", None)
+    if headers is None:
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", None)
+    if headers is not None:
+        try:
+            retry_after = float(headers.get("Retry-After", ""))
+        except (TypeError, ValueError):
+            retry_after = None
+    if retry_after is not None and retry_after > 0:
+        delay = max(delay, min(retry_after, 60.0))
+    return delay
+
+
+def _is_retryable(exc) -> bool:
+    """Whether retrying issues a fresh upstream request safely.
+
+    Definitive upstream rejections (BardErrorInfo, non-429 4xx) are not
+    retried -- retrying would duplicate inference and repeat the same
+    rejection. Transient network/timeout/5xx/429 failures are retried
+    with bounded exponential backoff.
+    """
+    if _is_bard_rejection(exc):
+        return False
+    status = _http_status_of(exc)
+    if status is not None:
+        return status == 429 or status >= 500
+    return True
 
 
 def load_cookie() -> tuple:
@@ -210,8 +263,9 @@ def generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None
     ctx = _get_ssl_ctx()
     proxy = CONFIG.get("proxy")
 
+    attempts = max(1, int(CONFIG["retry_attempts"]))
     last_err = None
-    for attempt in range(CONFIG["retry_attempts"]):
+    for attempt in range(attempts):
         try:
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             if proxy:
@@ -226,9 +280,12 @@ def generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None
             return extract_response_text(raw)
         except Exception as e:
             last_err = e
-            if attempt < CONFIG["retry_attempts"] - 1:
-                log(f"Retry {attempt+1}/{CONFIG['retry_attempts']}: {e}")
-                time.sleep(CONFIG["retry_delay_sec"])
+            if attempt < attempts - 1 and _is_retryable(e):
+                delay = _retry_delay_sec(attempt, e)
+                log(f"Retry {attempt+1}/{attempts} in {delay:.0f}s: {type(e).__name__}")
+                time.sleep(delay)
+            else:
+                break
     raise last_err
 
 
@@ -245,9 +302,10 @@ def generate_stream(prompt: str, model_id: int, think_mode: int, file_refs: list
     headers = _build_headers()
     client = _get_httpx_client()
 
+    attempts = max(1, int(CONFIG["retry_attempts"]))
     last_err = None
     emitted_raw_text = ""
-    for attempt in range(CONFIG["retry_attempts"]):
+    for attempt in range(attempts):
         try:
             with client.stream("POST", url, content=body, headers=headers) as resp:
                 resp.raise_for_status()
@@ -274,7 +332,16 @@ def generate_stream(prompt: str, model_id: int, think_mode: int, file_refs: list
             return
         except Exception as e:
             last_err = e
-            if attempt < CONFIG["retry_attempts"] - 1:
-                log(f"Stream retry {attempt+1}/{CONFIG['retry_attempts']}: {e}")
-                time.sleep(CONFIG["retry_delay_sec"])
+            if emitted_raw_text:
+                # Partial output was already sent to the client. Retrying
+                # would issue a duplicate inference request and could
+                # splice two different answers together, so stop here.
+                log(f"Stream interrupted after partial output: {type(e).__name__}")
+                return
+            if attempt < attempts - 1 and _is_retryable(e):
+                delay = _retry_delay_sec(attempt, e)
+                log(f"Stream retry {attempt+1}/{attempts} in {delay:.0f}s: {type(e).__name__}")
+                time.sleep(delay)
+            else:
+                break
     raise last_err

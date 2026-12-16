@@ -1,1 +1,4 @@
-httpx>=0.25
+# Aix Gemini Gateway runtime dependencies.
+# httpx is the only third-party dependency (upstream streaming client).
+# Pinned to the version exercised by the test suite.
+httpx==0.28.1

@@ -1,9 +1,15 @@
+# Local Docker deployment (alternative to Render).
+#   cp .env.example .env   # then set a real GATEWAY_API_KEYS in .env
+#   docker compose -f docker-compose.local.yml up -d --build
+# Secrets come from the environment / .env file, never from config.json.
 services:
   gemini-web2api:
     build: .
-    container_name: gemini-web2api
+    container_name: aix-gemini-gateway
+    environment:
+      APP_ENV: production
+      REQUIRE_API_KEY: "true"
+      GATEWAY_API_KEYS: ${GATEWAY_API_KEYS:?set GATEWAY_API_KEYS in .env}
     ports:
-      - "8081:8081"
-    volumes:
-      - ./config.json:/app/config.json
+      - "${PORT:-8081}:8081"
     restart: unless-stopped
