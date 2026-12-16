@@ -135,8 +135,25 @@ unlimited.
 | 504 | Upstream timeout | `upstream_timeout` |
 
 Error messages are sanitised/redacted; the gateway never returns `200`
-with a fabricated answer when inference failed (except mid-stream SSE,
-where headers are already sent — the stream then simply terminates).
+with a fabricated answer when inference failed.
+
+Streaming failures:
+
+- If the upstream fails **before the first token**, no SSE headers have
+  been sent yet; the gateway returns a normal JSON error (`502`/`504`,
+  same shape as non-streaming). The client never sees an empty `200`
+  event stream. (`/v1/responses` always buffers the upstream call
+  before streaming, so its failures are always JSON errors.)
+- If the stream breaks **after** content was already sent, the gateway
+  emits one final in-band error event and closes the stream without
+  `finish_reason: "stop"` and without `data: [DONE]`:
+  - `/v1/chat/completions` (`stream: true`):
+    `data: {"error": {"message": "...", "type": "server_error", "code": "upstream_error"}}`
+  - Google route (`:streamGenerateContent`):
+    `data: {"error": {"code": 502, "message": "...", "status": "UNAVAILABLE"}}`
+
+  Clients should treat the answer as incomplete unless the normal
+  finish / `[DONE]` sentinel was received.
 
 ## Limits & behaviour
 

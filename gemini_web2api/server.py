@@ -429,35 +429,50 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return
 
         if stream and (not tools or tool_choice == "none"):
+            # Prime the upstream stream before sending SSE headers so an
+            # upstream failure before any content is a normal JSON error
+            # (502/504) instead of a silent empty 200 stream.
             try:
-                self._start_sse()
-                first_chunk = {
-                    "id": cid,
-                    "object": "chat.completion.chunk",
-                    "created": int(time.time()),
-                    "model": model_name,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {"role": "assistant"},
-                        "finish_reason": None,
-                    }],
-                }
-                self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
+                gen = generate_stream(prompt, model_id, think_mode, file_refs, extra_fields)
+                first_delta = next(gen, None)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as e:
+                self._send_upstream_error(e)
+                return
+            self._start_sse()
+
+            def write_chunk(delta_obj, finish=None):
+                chunk = {"id": cid, "object": "chat.completion.chunk",
+                         "created": int(time.time()), "model": model_name,
+                         "choices": [{"index": 0, "delta": delta_obj,
+                                      "finish_reason": finish}]}
+                self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
                 self.wfile.flush()
-                for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
-                    chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                             "model": model_name, "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]}
-                    self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
-                    self.wfile.flush()
-                end = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                       "model": model_name, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
-                self.wfile.write(f"data: {json.dumps(end)}\n\n".encode())
+
+            try:
+                write_chunk({"role": "assistant"})
+                if first_delta is not None:
+                    write_chunk({"content": first_delta})
+                for delta in gen:
+                    write_chunk({"content": delta})
+                write_chunk({}, "stop")
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:
+                # Headers are already sent: report the failure in-band and
+                # terminate without finish_reason=stop or [DONE].
                 log(f"Stream error: {type(e).__name__}")
+                status, message = upstream_error_status(e)
+                err_type, code = _ERROR_TYPES.get(status, ("server_error", "internal_error"))
+                err_event = {"error": {"message": message, "type": err_type, "code": code}}
+                try:
+                    self.wfile.write(f"data: {json.dumps(err_event, ensure_ascii=False)}\n\n".encode())
+                    self.wfile.flush()
+                except Exception:
+                    pass
             return
 
         try:
@@ -754,18 +769,33 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
         if stream and not has_tools:
             try:
-                self._start_sse()
-                full_text = ""
-                for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
+                gen = generate_stream(prompt, model_id, think_mode, file_refs, extra_fields)
+                first_delta = next(gen, None)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as e:
+                self._send_upstream_error(e, google=True)
+                return
+            self._start_sse()
+            full_text = ""
+
+            def write_google_chunk(delta_text):
+                chunk_obj = {
+                    "candidates": [{"content": {"parts": [{"text": delta_text}], "role": "model"}, "index": 0}],
+                    "modelVersion": model_name,
+                }
+                self.wfile.write(f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode())
+                self.wfile.flush()
+
+            try:
+                if first_delta:
+                    full_text += first_delta
+                    write_google_chunk(first_delta)
+                for delta in gen:
                     if not delta:
                         continue
                     full_text += delta
-                    chunk_obj = {
-                        "candidates": [{"content": {"parts": [{"text": delta}], "role": "model"}, "index": 0}],
-                        "modelVersion": model_name,
-                    }
-                    self.wfile.write(f"data: {json.dumps(chunk_obj, ensure_ascii=False)}\n\n".encode())
-                    self.wfile.flush()
+                    write_google_chunk(delta)
                 final_chunk = {
                     "candidates": [{"finishReason": "STOP", "index": 0}],
                     "usageMetadata": {
@@ -780,7 +810,17 @@ class GeminiHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:
+                # Headers are already sent: report the failure in-band and
+                # terminate without a STOP finishReason.
                 log(f"Google stream error: {type(e).__name__}")
+                status, message = upstream_error_status(e)
+                err_obj = {"error": {"code": status, "message": message,
+                                     "status": _GOOGLE_STATUSES.get(status, "UNKNOWN")}}
+                try:
+                    self.wfile.write(f"data: {json.dumps(err_obj, ensure_ascii=False)}\n\n".encode())
+                    self.wfile.flush()
+                except Exception:
+                    pass
             return
 
         try:
