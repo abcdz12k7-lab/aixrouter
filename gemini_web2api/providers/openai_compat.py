@@ -51,8 +51,9 @@ class OpenAICompatibleProvider(Provider):
         if base_url is None:
             base_url = CONFIG.get("ollama_base_url") if is_ollama \
                 else CONFIG.get("openai_compatible_base_url")
-        if api_key is None and not is_ollama:
-            api_key = CONFIG.get("openai_compatible_api_key")
+        if api_key is None:
+            api_key = CONFIG.get("ollama_api_key") if is_ollama \
+                else CONFIG.get("openai_compatible_api_key")
         if configured_models is None:
             configured_models = CONFIG.get("ollama_models") if is_ollama \
                 else CONFIG.get("openai_compatible_models")
@@ -62,7 +63,8 @@ class OpenAICompatibleProvider(Provider):
             if not path.endswith("/v1"):
                 base = base + "/v1"
         self.base_url = base
-        self.api_key = (str(api_key).strip() if api_key else "") if not is_ollama else ""
+        is_local_ollama = is_ollama and (urlparse(base).hostname in ("localhost", "127.0.0.1", "::1", "ollama"))
+        self.api_key = "" if is_local_ollama else (str(api_key).strip() if api_key else "")
         self.configured_models = _clean_models(configured_models)
         self._transport = transport
         self._client = client
@@ -96,6 +98,37 @@ class OpenAICompatibleProvider(Provider):
                     kwargs["proxy"] = proxy
             self._client = httpx.Client(**kwargs)
             return self._client
+
+    def _ollama_root(self) -> str:
+        if self.base_url.endswith("/v1"):
+            return self.base_url[:-3]
+        return self.base_url
+
+    def ollama_ps(self) -> list:
+        """Return currently loaded Ollama models from /api/ps (empty list if unavailable)."""
+        if self.name != "ollama" or not self.is_configured():
+            return []
+        try:
+            resp = self._get_client().get(f"{self._ollama_root()}/api/ps", headers=self._headers())
+            if resp.status_code >= 400:
+                return []
+            return list((resp.json() or {}).get("models") or [])
+        except Exception:
+            return []
+
+    def ollama_manage_model(self, model: str, keep_alive="5m") -> bool:
+        """Warm up (keep_alive='5m') or unload (keep_alive=0) an Ollama model."""
+        if self.name != "ollama" or not self.is_configured() or not model:
+            return False
+        try:
+            resp = self._get_client().post(
+                f"{self._ollama_root()}/api/generate",
+                headers=self._headers(),
+                json={"model": model, "prompt": "", "keep_alive": keep_alive},
+            )
+            return resp.status_code < 400
+        except Exception:
+            return False
 
     def _headers(self):
         headers = {"Content-Type": "application/json"}
@@ -184,6 +217,8 @@ class OpenAICompatibleProvider(Provider):
                     content.append({"type": "image_url", "image_url": {"url": data_url(p)}})
                 messages = [{"role": "user", "content": content}]
         payload = {"model": model, "messages": messages, "stream": bool(stream)}
+        if self.name == "ollama" and CONFIG.get("ollama_num_ctx"):
+            payload.setdefault("options", {})["num_ctx"] = int(CONFIG["ollama_num_ctx"])
         for key in ("temperature", "max_tokens", "stop", "response_format",
                     "tools", "tool_choice", "parallel_tool_calls"):
             if opts.get(key) is not None:

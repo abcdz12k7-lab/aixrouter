@@ -37,8 +37,11 @@ _CONFIG_KEYS = (
     "retry_delay_sec", "proxy",
     "gemini_api_key", "gemini_api_base_url", "gemini_api_models",
     "openai_compatible_base_url", "openai_compatible_api_key",
-    "openai_compatible_models", "ollama_base_url", "ollama_models",
+    "openai_compatible_models", "ollama_base_url", "ollama_api_key",
+    "ollama_models", "ollama_num_ctx", "model_aliases",
 )
+
+ROLE_ALIASES = ("aix-auto", "aix-chat", "aix-code", "aix-fast", "aix-reasoning", "aix-agent")
 
 
 @dataclass(frozen=True)
@@ -96,14 +99,44 @@ class ProviderRegistry:
         except Exception:
             return False
 
-    def _pick_auto_route(self):
-        """Select the healthiest configured provider+model for 'aix-auto'."""
+    @staticmethod
+    def _pick_model_for_role(role: str, avail: dict, default_model: str):
+        if not avail:
+            return None
+        ids = list(avail.keys())
+        if role in ("aix-code", "aix-agent"):
+            for hint in ("qwen2.5-coder", "qwen3-coder", "deepseek-coder", "coder", "codellama", "gemini-2.5-flash"):
+                for mid in ids:
+                    if hint in mid.lower():
+                        return mid
+        elif role == "aix-reasoning":
+            for hint in ("r1", "reasoning", "thinking", "qwen3", "gemini-2.5-pro"):
+                for mid in ids:
+                    if hint in mid.lower():
+                        return mid
+        elif role == "aix-fast":
+            for hint in ("1.5b", "3b", "lite", "flash-lite", "mini", "haiku", "8b"):
+                for mid in ids:
+                    if hint in mid.lower():
+                        return mid
+        if default_model in avail:
+            return default_model
+        return ids[0]
+
+    def _pick_auto_route(self, alias: str = "aix-auto"):
+        """Select the healthiest configured provider+model for an aix-* alias."""
+        configured_aliases = CONFIG.get("model_aliases") or {}
+        explicit_target = configured_aliases.get(alias)
+        if explicit_target and explicit_target not in ROLE_ALIASES:
+            resolved = self.resolve(explicit_target)
+            if not resolved.error and resolved.routes:
+                return list(resolved.routes)
+
         order = list(self.priority_names)
         default_prov = CONFIG.get("default_provider")
         if default_prov in order:
             order.remove(default_prov)
             order.insert(0, default_prov)
-        # Prefer closed-circuit providers first, then any configured provider.
         closed = [n for n in order if n in self.providers and self._configured(self.providers[n]) and self.breaker.allow(n)]
         candidates = closed or [n for n in order if n in self.providers and self._configured(self.providers[n])]
         routes = []
@@ -111,7 +144,12 @@ class ProviderRegistry:
         for name in candidates:
             provider = self.providers[name]
             if name == "gemini_web":
-                model_id = default_model if default_model in MODELS else "gemini-3.6-flash"
+                if alias == "aix-reasoning" and "gemini-3.5-flash-thinking" in MODELS:
+                    model_id = "gemini-3.5-flash-thinking"
+                elif alias == "aix-fast" and "gemini-flash-lite" in MODELS:
+                    model_id = "gemini-flash-lite"
+                else:
+                    model_id = default_model if default_model in MODELS else "gemini-3.6-flash"
                 routes.append(Route(provider, model_id))
                 continue
             avail = {}
@@ -119,20 +157,17 @@ class ProviderRegistry:
                 avail = provider.models() or {}
             except Exception:
                 avail = {}
-            if default_model in avail:
-                routes.append(Route(provider, default_model))
-            elif name == "gemini_api" and "gemini-2.5-flash" in avail:
-                routes.append(Route(provider, "gemini-2.5-flash"))
-            elif avail:
-                routes.append(Route(provider, next(iter(avail))))
+            picked = self._pick_model_for_role(alias, avail, default_model)
+            if picked:
+                routes.append(Route(provider, picked))
         return routes
 
     def resolve(self, requested) -> ResolvedModel:
         normalized = requested.strip() if isinstance(requested, str) else requested
-        if normalized == "aix-auto":
-            routes = self._pick_auto_route()
+        if normalized in ROLE_ALIASES:
+            routes = self._pick_auto_route(normalized)
             if not routes:
-                return ResolvedModel(error="No configured provider available for aix-auto")
+                return ResolvedModel(error=f"No configured provider available for {normalized}")
             return ResolvedModel(name=routes[0].model, routes=tuple(routes))
         web_name, _mode, _think, web_err, _extra = resolve_model(normalized)
         matching = []

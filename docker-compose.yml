@@ -1,0 +1,85 @@
+# Independent Self-Hosted Aix AI Gateway + Private Ollama + HTTPS Caddy
+# Usage:
+#   cp .env.example .env   # set GATEWAY_API_KEYS, DOMAIN, DEFAULT_PROVIDER=ollama, DEFAULT_MODEL=...
+#   docker compose up -d --build
+#
+# Ollama stays strictly on the private internal Docker network (never exposed publicly).
+# Only Caddy (80/443 HTTPS) is exposed to the internet.
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: aix-ollama
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-10m}
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-2}
+      OLLAMA_MAX_LOADED_MODELS: ${OLLAMA_MAX_LOADED_MODELS:-1}
+    networks:
+      - aix_internal
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  aix-gateway:
+    build: .
+    container_name: aix-gateway
+    restart: unless-stopped
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      APP_NAME: ${APP_NAME:-Aix AI Gateway}
+      APP_ENV: production
+      HOST: 0.0.0.0
+      PORT: 8081
+      REQUIRE_API_KEY: "true"
+      GATEWAY_API_KEYS: ${GATEWAY_API_KEYS:?set GATEWAY_API_KEYS in .env}
+      DEFAULT_PROVIDER: ${DEFAULT_PROVIDER:-ollama}
+      PROVIDER_PRIORITY: ${PROVIDER_PRIORITY:-ollama,openai_compatible,gemini_api,gemini_web}
+      ENABLE_PROVIDER_FALLBACK: ${ENABLE_PROVIDER_FALLBACK:-false}
+      DEFAULT_MODEL: ${DEFAULT_MODEL:-qwen2.5-coder:7b}
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-32768}
+      AIX_AGENT_MODEL: ${AIX_AGENT_MODEL:-}
+      AIX_CODE_MODEL: ${AIX_CODE_MODEL:-}
+      AIX_CHAT_MODEL: ${AIX_CHAT_MODEL:-}
+      AIX_FAST_MODEL: ${AIX_FAST_MODEL:-}
+      AIX_REASONING_MODEL: ${AIX_REASONING_MODEL:-}
+      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-180}
+      MAX_CONCURRENT_REQUESTS: ${MAX_CONCURRENT_REQUESTS:-4}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-60}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    networks:
+      - aix_internal
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: aix-caddy
+    restart: unless-stopped
+    depends_on:
+      - aix-gateway
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      AIX_DOMAIN: ${AIX_DOMAIN:-:80}
+    volumes:
+      - ./deployment/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - aix_internal
+
+volumes:
+  ollama_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  aix_internal:
+    driver: bridge

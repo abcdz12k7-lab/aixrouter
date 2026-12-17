@@ -1,0 +1,12 @@
+{$AIX_DOMAIN::80} {
+    encode zstd gzip
+
+    reverse_proxy aix-gateway:8081 {
+        # Disable response buffering for SSE token streaming
+        flush_interval -1
+        transport http {
+            read_timeout 300s
+            write_timeout 300s
+        }
+    }
+}

@@ -65,7 +65,10 @@ DEFAULT_CONFIG = {
     "openai_compatible_api_key": None,
     "openai_compatible_models": [],
     "ollama_base_url": None,
+    "ollama_api_key": None,
     "ollama_models": [],
+    "ollama_num_ctx": None,
+    "model_aliases": {},
 }
 
 CONFIG = dict(DEFAULT_CONFIG)
@@ -207,8 +210,23 @@ def apply_env_config(config=None):
         config["openai_compatible_models"] = _split_csv(env["OPENAI_COMPATIBLE_MODELS"])
     if env.get("OLLAMA_BASE_URL"):
         config["ollama_base_url"] = env["OLLAMA_BASE_URL"].strip()
+    if env.get("OLLAMA_API_KEY"):
+        config["ollama_api_key"] = env["OLLAMA_API_KEY"].strip()
     if "OLLAMA_MODELS" in env:
         config["ollama_models"] = _split_csv(env["OLLAMA_MODELS"])
+    if env.get("OLLAMA_NUM_CTX"):
+        config["ollama_num_ctx"] = _parse_int_env("OLLAMA_NUM_CTX", env["OLLAMA_NUM_CTX"])
+    aliases = dict(config.get("model_aliases") or {})
+    for alias_key, env_name in (
+        ("aix-chat", "AIX_CHAT_MODEL"),
+        ("aix-code", "AIX_CODE_MODEL"),
+        ("aix-fast", "AIX_FAST_MODEL"),
+        ("aix-reasoning", "AIX_REASONING_MODEL"),
+        ("aix-agent", "AIX_AGENT_MODEL"),
+    ):
+        if env.get(env_name):
+            aliases[alias_key] = env[env_name].strip()
+    config["model_aliases"] = aliases
     return config
 
 

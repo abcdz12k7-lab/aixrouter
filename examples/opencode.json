@@ -10,6 +10,10 @@
       },
       "models": {
         "aix-auto": { "name": "Aix Auto (Healthiest Provider)" },
+        "aix-agent": { "name": "Aix Agent (Coding + Tools)", "limit": { "context": 32768, "output": 8192 } },
+        "aix-code": { "name": "Aix Code (Coding Model)", "limit": { "context": 32768, "output": 8192 } },
+        "qwen2.5-coder:7b": { "name": "Qwen 2.5 Coder 7B (Ollama)", "limit": { "context": 32768, "output": 8192 } },
+        "qwen2.5-coder:14b": { "name": "Qwen 2.5 Coder 14B (Ollama)", "limit": { "context": 32768, "output": 8192 } },
         "gemini-2.5-flash": { "name": "Gemini 2.5 Flash (Official Gemini API)" },
         "gemini-3.6-flash": { "name": "Gemini 3.6 Flash (Aix Gateway)" },
         "gemini-3.7-flash": { "name": "Gemini 3.7 Flash (Aix Gateway)" },

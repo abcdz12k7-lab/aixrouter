@@ -24,7 +24,7 @@ from .config import CONFIG
 from .gemini import HAS_HTTPX, UpstreamChallengeError, generate, generate_stream, log
 from .models import MODELS, resolve_model
 from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
-from .providers import ProviderError, get_registry
+from .providers import ProviderError, ROLE_ALIASES, get_registry
 from .providers.base import ProviderResult, http_status_of, is_caller_error
 from .tools import google_contents_to_prompt, messages_to_prompt, parse_google_function_calls, parse_tool_calls
 
@@ -573,11 +573,11 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     if raw_id and "/" not in raw_id:
                         reg = get_registry()
                         item = reg.catalog().get(model_id)
-                        if item is None and model_id == "aix-auto":
-                            auto_res = reg.resolve("aix-auto")
+                        if item is None and model_id in ROLE_ALIASES:
+                            auto_res = reg.resolve(model_id)
                             if not auto_res.error and auto_res.routes:
                                 item = {
-                                    "id": "aix-auto", "created": 1700000000,
+                                    "id": model_id, "created": 1700000000,
                                     "owned_by": "aix-gateway",
                                     "description": f"Smart alias ({auto_res.routes[0].provider_name}:{auto_res.routes[0].model})",
                                     "providers": [r.provider_name for r in auto_res.routes],
