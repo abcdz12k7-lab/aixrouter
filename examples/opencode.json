@@ -9,6 +9,8 @@
         "apiKey": "{env:GATEWAY_API_KEY}"
       },
       "models": {
+        "aix-auto": { "name": "Aix Auto (Healthiest Provider)" },
+        "gemini-2.5-flash": { "name": "Gemini 2.5 Flash (Official Gemini API)" },
         "gemini-3.6-flash": { "name": "Gemini 3.6 Flash (Aix Gateway)" },
         "gemini-3.7-flash": { "name": "Gemini 3.7 Flash (Aix Gateway)" },
         "gemini-3.5-flash": { "name": "Gemini 3.5 Flash (Aix Gateway)" },
