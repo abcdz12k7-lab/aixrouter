@@ -1,0 +1,53 @@
+# Mode B: Private Ollama + Authenticated HTTPS Caddy Proxy (for Render -> Remote Ollama)
+# Usage:
+#   Set OLLAMA_DOMAIN and OLLAMA_API_KEY in .env
+#   docker compose -f docker-compose.ollama-only.yml up -d
+#   docker exec aix-ollama ollama pull qwen2.5-coder:7b
+#
+# Then on Render (https://aixrouter.onrender.com) set:
+#   DEFAULT_PROVIDER=ollama
+#   OLLAMA_BASE_URL=https://<your-ollama-domain>
+#   OLLAMA_API_KEY=<same-OLLAMA_API_KEY>
+#   DEFAULT_MODEL=qwen2.5-coder:7b
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: aix-ollama
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-10m}
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-1}
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    networks:
+      - ollama_internal
+
+  caddy-ollama:
+    image: caddy:2-alpine
+    container_name: aix-caddy-ollama
+    restart: unless-stopped
+    depends_on:
+      - ollama
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      OLLAMA_DOMAIN: ${OLLAMA_DOMAIN:?set OLLAMA_DOMAIN in .env}
+      OLLAMA_API_KEY: ${OLLAMA_API_KEY:?set OLLAMA_API_KEY in .env}
+    volumes:
+      - ./deployment/Caddyfile.ollama-proxy:/etc/caddy/Caddyfile:ro
+      - caddy_ollama_data:/data
+      - caddy_ollama_config:/config
+    networks:
+      - ollama_internal
+
+volumes:
+  ollama_data:
+  caddy_ollama_data:
+  caddy_ollama_config:
+
+networks:
+  ollama_internal:
+    driver: bridge

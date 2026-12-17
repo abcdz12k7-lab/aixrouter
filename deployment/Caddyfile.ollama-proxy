@@ -1,0 +1,14 @@
+{$OLLAMA_DOMAIN} {
+    @unauthorized {
+        not header Authorization "Bearer {$OLLAMA_API_KEY}"
+    }
+    respond @unauthorized "Unauthorized" 401
+
+    reverse_proxy ollama:11434 {
+        flush_interval -1
+        transport http {
+            read_timeout 300s
+            write_timeout 300s
+        }
+    }
+}
