@@ -15,6 +15,7 @@ from ..config import CONFIG
 from .base import (
     Provider,
     ProviderError,
+    ProviderResult,
     data_url,
     error_event_details,
     image_b64,
@@ -161,27 +162,32 @@ class OpenAICompatibleProvider(Provider):
             return dict(found)
 
     def _payload(self, model, prompt, images, stream, options=None):
-        parts = load_images(images)
-        if not parts:
-            messages = [{"role": "user", "content": prompt}]
-        elif self.name == "ollama":
-            messages = [{
-                "role": "user",
-                "content": prompt,
-                "images": [image_b64(p) for p in parts],
-            }]
+        opts = options if isinstance(options, dict) else {}
+        raw_messages = opts.get("messages")
+        if isinstance(raw_messages, list) and raw_messages and not images:
+            messages = raw_messages
         else:
-            content = []
-            if prompt:
-                content.append({"type": "text", "text": prompt})
-            for p in parts:
-                content.append({"type": "image_url", "image_url": {"url": data_url(p)}})
-            messages = [{"role": "user", "content": content}]
+            parts = load_images(images)
+            if not parts:
+                messages = [{"role": "user", "content": prompt}]
+            elif self.name == "ollama":
+                messages = [{
+                    "role": "user",
+                    "content": prompt,
+                    "images": [image_b64(p) for p in parts],
+                }]
+            else:
+                content = []
+                if prompt:
+                    content.append({"type": "text", "text": prompt})
+                for p in parts:
+                    content.append({"type": "image_url", "image_url": {"url": data_url(p)}})
+                messages = [{"role": "user", "content": content}]
         payload = {"model": model, "messages": messages, "stream": bool(stream)}
-        if isinstance(options, dict):
-            for key in ("temperature", "max_tokens", "stop", "response_format"):
-                if options.get(key) is not None:
-                    payload[key] = options[key]
+        for key in ("temperature", "max_tokens", "stop", "response_format",
+                    "tools", "tool_choice", "parallel_tool_calls"):
+            if opts.get(key) is not None:
+                payload[key] = opts[key]
         return payload
 
     def _error_from_status(self, status, body_text="", headers=None, retry_after=None):
@@ -244,43 +250,59 @@ class OpenAICompatibleProvider(Provider):
         return ""
 
     @classmethod
-    def _extract_message_text(cls, data):
+    def _extract_message(cls, data):
         if not isinstance(data, dict):
-            return ""
+            return "", []
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
-            return ""
+            return "", []
         choice = choices[0]
         if not isinstance(choice, dict):
-            return ""
+            return "", []
         message = choice.get("message")
         if not isinstance(message, dict):
-            return ""
-        return cls._content_text(message.get("content"))
+            return "", []
+        text = cls._content_text(message.get("content"))
+        tool_calls = message.get("tool_calls") or []
+        if not isinstance(tool_calls, list):
+            tool_calls = []
+        return text, tool_calls
+
+    @classmethod
+    def _extract_message_text(cls, data):
+        text, _ = cls._extract_message(data)
+        return text
 
     @staticmethod
-    def _extract_delta_text(data):
+    def _extract_delta(data):
         if not isinstance(data, dict):
-            return ""
+            return "", None
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
-            return ""
+            return "", None
         choice = choices[0]
         if not isinstance(choice, dict):
-            return ""
+            return "", None
         delta = choice.get("delta")
         if not isinstance(delta, dict):
-            return ""
+            return "", None
+        tool_calls = delta.get("tool_calls")
         content = delta.get("content")
+        text = ""
         if isinstance(content, str):
-            return content
-        if isinstance(content, list):
+            text = content
+        elif isinstance(content, list):
             out = []
             for part in content:
                 if isinstance(part, dict) and isinstance(part.get("text"), str):
                     out.append(part["text"])
-            return "".join(out)
-        return ""
+            text = "".join(out)
+        return text, tool_calls
+
+    @classmethod
+    def _extract_delta_text(cls, data):
+        text, _ = cls._extract_delta(data)
+        return text
 
     def generate(self, model: str, prompt: str, images=None, options=None) -> str:
         if not self.is_configured():
@@ -303,10 +325,17 @@ class OpenAICompatibleProvider(Provider):
                 if isinstance(data, dict) and data.get("error"):
                     raise self._error_from_event(
                         data["error"], getattr(resp, "headers", None))
-                text = self._extract_message_text(data)
-                if not text:
+                text, tool_calls = self._extract_message(data)
+                if not text and not tool_calls:
                     raise ProviderError(f"{self.name} returned an empty response",
                                         status=502, retryable=False)
+                if tool_calls:
+                    return ProviderResult(
+                        text=text,
+                        tool_calls=tool_calls,
+                        finish_reason="tool_calls",
+                        model=model,
+                    )
                 return text
             except Exception as exc:
                 err = self._wrap_exception(exc)
@@ -383,10 +412,13 @@ class OpenAICompatibleProvider(Provider):
                 if isinstance(obj, dict) and obj.get("error"):
                     raise self._error_from_event(
                         obj["error"], getattr(resp, "headers", None))
-                text = self._extract_delta_text(obj)
+                text, tool_calls = self._extract_delta(obj)
                 if text:
                     produced = True
                     yield text
+                if tool_calls:
+                    produced = True
+                    yield {"tool_calls": tool_calls}
         if not produced:
             raise ProviderError(f"{self.name} returned an empty response",
                                 status=502, retryable=False)

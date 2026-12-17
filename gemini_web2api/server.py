@@ -21,11 +21,11 @@ from .cloud import (
     upstream_retry_after,
 )
 from .config import CONFIG
-from .gemini import HAS_HTTPX, generate, generate_stream, log
+from .gemini import HAS_HTTPX, UpstreamChallengeError, generate, generate_stream, log
 from .models import MODELS, resolve_model
 from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
 from .providers import ProviderError, get_registry
-from .providers.base import is_caller_error
+from .providers.base import ProviderResult, http_status_of, is_caller_error
 from .tools import google_contents_to_prompt, messages_to_prompt, parse_google_function_calls, parse_tool_calls
 
 _ERROR_TYPES = {
@@ -113,10 +113,21 @@ def _close_stream(gen):
             pass
 
 
+def _failure_reason(exc):
+    if isinstance(exc, UpstreamChallengeError) or "anti-bot" in str(exc).lower() or "sorry" in str(exc).lower():
+        return "challenged"
+    if http_status_of(exc) == 429:
+        return "rate_limited"
+    return None
+
+
 def _iter_text_deltas(gen):
-    """Stream text deltas; reject non-text provider output as a failure."""
+    """Stream text deltas or native tool_call chunks; reject invalid delta types."""
     for delta in gen:
         if delta is None or delta == "":
+            continue
+        if isinstance(delta, dict) and "tool_calls" in delta:
+            yield delta
             continue
         if not isinstance(delta, str):
             raise ProviderError(
@@ -167,8 +178,14 @@ def _run_provider_generate(resolved, prompt, images, options=None, request_id=No
     for idx, route in enumerate(routes):
         t0 = time.monotonic()
         try:
-            text = _call_provider_generate(route.provider, route.model, prompt, images, options)
-            if not isinstance(text, str) or not text.strip():
+            res = _call_provider_generate(route.provider, route.model, prompt, images, options)
+            if isinstance(res, ProviderResult):
+                has_content = bool((res.text or "").strip()) or bool(res.tool_calls)
+                if not has_content:
+                    raise ProviderError(
+                        f"provider {route.provider_name} returned an empty response",
+                        status=502, retryable=False)
+            elif not isinstance(res, str) or not res.strip():
                 raise ProviderError(
                     f"provider {route.provider_name} returned an empty response",
                     status=502, retryable=False)
@@ -176,7 +193,7 @@ def _run_provider_generate(resolved, prompt, images, options=None, request_id=No
             latency_ms = int((time.monotonic() - t0) * 1000)
             if is_caller_error(exc):
                 raise
-            registry.breaker.record_failure(route.provider.name)
+            registry.breaker.record_failure(route.provider.name, reason=_failure_reason(exc))
             last_exc = exc
             log(f"req={request_id or '-'} provider={route.provider_name} model={route.model} "
                 f"status=error err={type(exc).__name__} latency_ms={latency_ms}")
@@ -188,7 +205,7 @@ def _run_provider_generate(resolved, prompt, images, options=None, request_id=No
         registry.breaker.record_success(route.provider.name)
         log(f"req={request_id or '-'} provider={route.provider_name} model={route.model} "
             f"status=ok latency_ms={latency_ms}")
-        return text
+        return res
     if last_exc is not None:
         raise last_exc
     raise ProviderError("no provider configured for requested model", status=503, retryable=False)
@@ -210,7 +227,11 @@ def _start_provider_stream(resolved, prompt, images, options=None, request_id=No
         try:
             gen = _call_provider_stream(route.provider, route.model, prompt, images, options)
             first_delta = next(gen, None)
-            if not isinstance(first_delta, str) or not first_delta.strip():
+            valid_first = (
+                (isinstance(first_delta, str) and bool(first_delta.strip()))
+                or (isinstance(first_delta, dict) and bool(first_delta.get("tool_calls")))
+            )
+            if not valid_first:
                 raise ProviderError(
                     f"provider {route.provider_name} returned an empty stream",
                     status=502, retryable=False)
@@ -219,7 +240,7 @@ def _start_provider_stream(resolved, prompt, images, options=None, request_id=No
             latency_ms = int((time.monotonic() - t0) * 1000)
             if is_caller_error(exc):
                 raise
-            registry.breaker.record_failure(route.provider.name)
+            registry.breaker.record_failure(route.provider.name, reason=_failure_reason(exc))
             last_exc = exc
             log(f"req={request_id or '-'} provider={route.provider_name} model={route.model} "
                 f"stream_start=error err={type(exc).__name__} latency_ms={latency_ms}")
@@ -500,14 +521,17 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 return
             if path == "/ready":
                 registry = get_registry()
+                providers_summary = registry.provider_summary()
+                ai_ready = any(p.get("available") for p in providers_summary)
                 self.send_json({
-                    "status": "ready",
+                    "status": "ready" if ai_ready else "degraded",
+                    "ai_ready": ai_ready,
                     "version": __version__,
                     "checks": {
                         "streaming": "httpx" if HAS_HTTPX else "buffered",
                         "tool_calling": bool(CONFIG.get("enable_tool_calling", True)),
                     },
-                    "providers": registry.provider_summary(),
+                    "providers": providers_summary,
                     "uptime_sec": int(time.monotonic() - _START_TIME),
                 })
                 return
@@ -526,27 +550,55 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 if not self._check_rate_limit():
                     return
                 if path == "/v1/models":
-                    data = [
-                        {"id": item["id"], "object": "model", "created": item["created"],
-                         "owned_by": item["owned_by"], "description": item["description"]}
-                        for item in get_registry().catalog().values()
-                    ]
+                    data = []
+                    for item in get_registry().catalog().values():
+                        entry = {
+                            "id": item["id"], "object": "model",
+                            "created": item["created"],
+                            "owned_by": item["owned_by"],
+                            "description": item["description"],
+                        }
+                        if item.get("capabilities"):
+                            entry["capabilities"] = item["capabilities"]
+                        if item.get("context_window"):
+                            entry["context_window"] = item["context_window"]
+                        if item.get("max_output_tokens"):
+                            entry["max_output_tokens"] = item["max_output_tokens"]
+                        data.append(entry)
                     self.send_json({"object": "list", "data": data})
                 elif path.startswith("/v1/models/"):
                     raw_id = path[len("/v1/models/"):]
                     model_id = unquote(raw_id)
                     item = None
                     if raw_id and "/" not in raw_id:
-                        item = get_registry().catalog().get(model_id)
+                        reg = get_registry()
+                        item = reg.catalog().get(model_id)
+                        if item is None and model_id == "aix-auto":
+                            auto_res = reg.resolve("aix-auto")
+                            if not auto_res.error and auto_res.routes:
+                                item = {
+                                    "id": "aix-auto", "created": 1700000000,
+                                    "owned_by": "aix-gateway",
+                                    "description": f"Smart alias ({auto_res.routes[0].provider_name}:{auto_res.routes[0].model})",
+                                    "providers": [r.provider_name for r in auto_res.routes],
+                                    "capabilities": {"streaming": True, "tool_calling": True, "vision": True},
+                                }
                     if item is None:
                         self._send_error(f"model not found: {model_id}", 404)
                     else:
-                        self.send_json({
+                        resp_item = {
                             "id": item["id"], "object": "model",
                             "created": item["created"], "owned_by": item["owned_by"],
                             "description": item["description"],
                             "providers": list(item.get("providers") or []),
-                        })
+                        }
+                        if item.get("capabilities"):
+                            resp_item["capabilities"] = item["capabilities"]
+                        if item.get("context_window"):
+                            resp_item["context_window"] = item["context_window"]
+                        if item.get("max_output_tokens"):
+                            resp_item["max_output_tokens"] = item["max_output_tokens"]
+                        self.send_json(resp_item)
                 elif path == "/v1beta/models":
                     models = []
                     for item in get_registry().catalog().values():
@@ -703,14 +755,23 @@ class GeminiHandler(BaseHTTPRequestHandler):
             self._send_error("empty prompt", 400, param="messages")
             return
 
+        if not resolved.is_web:
+            options["messages"] = messages
+            if tools:
+                options["tools"] = tools
+                options["tool_choice"] = tool_choice
+                if "parallel_tool_calls" in req:
+                    options["parallel_tool_calls"] = bool(req["parallel_tool_calls"])
+
         stream = bool(req.get("stream", False))
         if stream and not CONFIG.get("enable_streaming", True):
             self._send_error("streaming is disabled on this gateway", 400)
             return
         cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         req_id = self._request_id()
+        native_stream_tools = (not resolved.is_web)
 
-        if stream and (not tools or tool_choice == "none"):
+        if stream and ((not tools or tool_choice == "none") or native_stream_tools):
             # Prime the upstream stream before sending SSE headers so an
             # upstream failure before any content is a normal JSON error
             # (502/504) instead of a silent empty 200 stream.
@@ -738,11 +799,26 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
             try:
                 write_chunk({"role": "assistant"})
+                saw_tool_calls = False
+
+                def emit_delta(d):
+                    nonlocal saw_tool_calls
+                    if isinstance(d, dict) and "tool_calls" in d:
+                        saw_tool_calls = True
+                        tcs = []
+                        for i, tc in enumerate(d["tool_calls"]):
+                            item = dict(tc)
+                            item.setdefault("index", i)
+                            tcs.append(item)
+                        write_chunk({"tool_calls": tcs})
+                    elif isinstance(d, str) and d:
+                        write_chunk({"content": d})
+
                 if first_delta is not None:
-                    write_chunk({"content": first_delta})
+                    emit_delta(first_delta)
                 for delta in _iter_text_deltas(gen):
-                    write_chunk({"content": delta})
-                write_chunk({}, "stop")
+                    emit_delta(delta)
+                write_chunk({}, "tool_calls" if saw_tool_calls else "stop")
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
@@ -764,15 +840,33 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            text = _run_provider_generate(
+            res = _run_provider_generate(
                 resolved, prompt, images, options=options, request_id=req_id)
         except Exception as e:
             self._send_upstream_error(e)
             return
 
         tool_calls = None
-        if tools and text and tool_choice != "none":
-            text, tool_calls = parse_tool_calls(text)
+        if isinstance(res, ProviderResult):
+            text = res.text or ""
+            tool_calls = res.tool_calls or None
+        else:
+            text = res
+            if tools and text and tool_choice != "none":
+                text, tool_calls = parse_tool_calls(text)
+
+        requires_tool = bool(tools) and (
+            tool_choice == "required"
+            or (isinstance(tool_choice, dict) and bool(tool_choice.get("function", {}).get("name")))
+        )
+        if requires_tool and not tool_calls:
+            self._send_error(
+                "tool_choice required could not be satisfied by the selected provider",
+                422,
+                param="tool_choice",
+            )
+            return
+
         msg = {"role": "assistant", "content": text or None}
         if tool_calls:
             msg["tool_calls"] = tool_calls

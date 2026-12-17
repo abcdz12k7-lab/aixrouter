@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.1-prod-ready] - 2026-12-18
+
+### Added
+- Native function/tool calling (`messages`, `tools`, `tool_choice`, `parallel_tool_calls`, `functionCall`/`functionResponse`) and streaming tool-call deltas in `GeminiApiProvider` and `OpenAICompatibleProvider`, with automatic JSON Schema cleaning (`$schema`, `additionalProperties`, `default`, `title`) for Gemini API.
+- `tool_choice="required"` and specific-function enforcement in `server.py` (returns HTTP `422` when a non-native provider fails to produce a tool call instead of falsely returning `finish_reason: "stop"`).
+- `aix-auto` smart model alias routing to the healthiest configured provider.
+- Detailed provider status classification (`operational`, `challenged`, `rate_limited`, `temporarily_unavailable`, `unconfigured`), `authenticated` flag, and `ai_ready` / `status: "ready" | "degraded"` in `GET /ready`.
+- Model capability metadata (`streaming`, `tool_calling`, `vision`, `context_window`, `max_output_tokens`) in `/v1/models` and `/v1/models/{model_id}`.
+
 ## [1.2.0-audit] - 2026-12-17
 
 ### Added

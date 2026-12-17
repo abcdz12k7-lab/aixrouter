@@ -163,5 +163,147 @@ class ProviderOptionsAndSsrfTests(unittest.TestCase):
             self.assertFalse(ctx.exception.retryable)
 
 
+class NativeToolCallingAndReadinessTests(GatewayHarnessMixin, unittest.TestCase):
+    def test_gemini_api_native_tool_call_and_schema_cleaning(self):
+        captured = {}
+
+        def handler(request):
+            captured["json"] = json.loads(request.content.decode())
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [{
+                        "content": {
+                            "parts": [{
+                                "functionCall": {
+                                    "name": "get_weather",
+                                    "args": {"city": "Chennai"},
+                                }
+                            }]
+                        }
+                    }]
+                },
+            )
+
+        provider = GeminiApiProvider(
+            api_key="test-key",
+            configured_models=["gemini-2.5-flash"],
+            transport=httpx.MockTransport(handler),
+        )
+        res = provider.generate(
+            "gemini-2.5-flash",
+            "Weather in Chennai?",
+            options={
+                "messages": [{"role": "user", "content": "Weather in Chennai?"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "Get weather",
+                        "parameters": {
+                            "$schema": "http://json-schema.org/draft-07/schema#",
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {"city": {"type": "string"}},
+                            "required": ["city"],
+                        },
+                    },
+                }],
+                "tool_choice": "required",
+            },
+        )
+        self.assertEqual(res.finish_reason, "tool_calls")
+        self.assertEqual(res.tool_calls[0]["function"]["name"], "get_weather")
+        self.assertEqual(json.loads(res.tool_calls[0]["function"]["arguments"]), {"city": "Chennai"})
+        # Schema cleaning & toolConfig mode ANY
+        decl = captured["json"]["tools"][0]["functionDeclarations"][0]
+        self.assertNotIn("$schema", decl["parameters"])
+        self.assertNotIn("additionalProperties", decl["parameters"])
+        self.assertEqual(captured["json"]["toolConfig"]["functionCallingConfig"]["mode"], "ANY")
+
+    def test_openai_compat_native_tool_call_and_stream(self):
+        def handler(request):
+            body = json.loads(request.content.decode())
+            if body.get("stream"):
+                sse = (
+                    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"add","arguments":"{\\"a\\":2,\\"b\\":3}"}}]}}]}\n\n'
+                    'data: [DONE]\n\n'
+                ).encode()
+                return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "add", "arguments": '{"a":2,"b":3}'},
+                            }],
+                        }
+                    }]
+                },
+            )
+
+        provider = OpenAICompatibleProvider(
+            base_url="https://api.example.com/v1",
+            api_key="test-key",
+            configured_models=["gpt-test"],
+            transport=httpx.MockTransport(handler),
+        )
+        opts = {
+            "messages": [{"role": "user", "content": "add 2 and 3"}],
+            "tools": [{"type": "function", "function": {"name": "add", "parameters": {"type": "object"}}}],
+            "tool_choice": "required",
+        }
+        res = provider.generate("gpt-test", "add 2 and 3", options=opts)
+        self.assertEqual(res.finish_reason, "tool_calls")
+        self.assertEqual(res.tool_calls[0]["function"]["name"], "add")
+
+        deltas = list(provider.generate_stream("gpt-test", "add 2 and 3", options=opts))
+        self.assertEqual(deltas[0]["tool_calls"][0]["function"]["name"], "add")
+
+    @mock.patch("gemini_web2api.server.generate", return_value="Plain text without tool call")
+    def test_required_tool_choice_rejects_plain_text_fallback(self, _mock_gen):
+        status, _, body, _ = self.post_json(
+            "/v1/chat/completions",
+            {
+                "model": "gemini-3.6-flash",
+                "messages": [{"role": "user", "content": "Call get_weather"}],
+                "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+                "tool_choice": "required",
+            },
+            headers=self.auth(),
+        )
+        self.assertEqual(status, 422)
+        self.assertEqual(body["error"]["param"], "tool_choice")
+
+    def test_aix_auto_resolves_and_ready_reports_challenged_degraded(self):
+        from gemini_web2api.providers import get_registry, reset_registry
+
+        reset_registry()
+        reg = get_registry()
+        res = reg.resolve("aix-auto")
+        self.assertIsNone(res.error)
+        self.assertTrue(len(res.routes) >= 1)
+
+        status, _, body = self.get_json("/v1/models/aix-auto", headers=self.auth())
+        self.assertEqual(status, 200)
+        self.assertEqual(body["id"], "aix-auto")
+
+        # Simulate challenge opening gemini_web circuit
+        for _ in range(3):
+            reg.breaker.record_failure("gemini_web", reason="challenged")
+        status, _, ready_body = self.get_json("/ready")
+        self.assertEqual(status, 200)
+        self.assertEqual(ready_body["status"], "degraded")
+        self.assertFalse(ready_body["ai_ready"])
+        web_entry = [p for p in ready_body["providers"] if p["name"] == "gemini_web"][0]
+        self.assertEqual(web_entry["status"], "challenged")
+        reg.breaker.reset()
+
+
 if __name__ == "__main__":
     unittest.main()

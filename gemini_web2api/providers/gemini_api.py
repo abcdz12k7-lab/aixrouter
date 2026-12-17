@@ -15,6 +15,7 @@ from ..config import CONFIG
 from .base import (
     Provider,
     ProviderError,
+    ProviderResult,
     error_event_details,
     image_b64,
     is_retryable,
@@ -94,7 +95,7 @@ class GeminiApiProvider(Provider):
                     "owned_by": "google",
                     "description": "Google Gemini API model",
                     "provider": self.name,
-                    "capabilities": {"streaming": True},
+                    "capabilities": {"streaming": True, "tool_calling": True, "vision": True},
                 }
                 for mid in self.configured_models
             }
@@ -145,7 +146,13 @@ class GeminiApiProvider(Provider):
                         "owned_by": "google",
                         "description": item.get("description") or item.get("displayName") or "Google Gemini API model",
                         "provider": self.name,
-                        "capabilities": {"streaming": True},
+                        "context_window": item.get("inputTokenLimit"),
+                        "max_output_tokens": item.get("outputTokenLimit"),
+                        "capabilities": {
+                            "streaming": "streamGenerateContent" in methods,
+                            "tool_calling": True,
+                            "vision": True,
+                        },
                     }
                 page_token = data.get("nextPageToken")
                 if not page_token:
@@ -159,31 +166,146 @@ class GeminiApiProvider(Provider):
 
     # ── request helpers ──────────────────────────────────────────────────
 
+    @staticmethod
+    def _clean_schema(schema):
+        if not isinstance(schema, dict):
+            return schema
+        cleaned = {}
+        for k, v in schema.items():
+            if k in ("$schema", "additionalProperties", "default", "title"):
+                continue
+            if isinstance(v, dict):
+                cleaned[k] = GeminiApiProvider._clean_schema(v)
+            elif isinstance(v, list):
+                cleaned[k] = [
+                    GeminiApiProvider._clean_schema(item) if isinstance(item, dict) else item
+                    for item in v
+                ]
+            else:
+                cleaned[k] = v
+        return cleaned
+
+    def _build_native_contents(self, messages, images):
+        system_parts = []
+        contents = []
+        tool_id_to_name = {}
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role", "user")
+            content = msg.get("content", "")
+            if role == "system":
+                if isinstance(content, str) and content:
+                    system_parts.append({"text": content})
+                elif isinstance(content, list):
+                    for c in content:
+                        if isinstance(c, dict) and c.get("type") in ("text", "input_text") and c.get("text"):
+                            system_parts.append({"text": c["text"]})
+                continue
+            if role == "assistant":
+                parts = []
+                if isinstance(content, str) and content:
+                    parts.append({"text": content})
+                for tc in msg.get("tool_calls") or []:
+                    fn = tc.get("function", {})
+                    name = fn.get("name", "")
+                    if tc.get("id") and name:
+                        tool_id_to_name[tc["id"]] = name
+                    raw_args = fn.get("arguments", "{}")
+                    try:
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                    except (ValueError, TypeError):
+                        args = {}
+                    parts.append({"functionCall": {"name": name, "args": args}})
+                if parts:
+                    contents.append({"role": "model", "parts": parts})
+                continue
+            if role == "tool":
+                name = msg.get("name") or tool_id_to_name.get(msg.get("tool_call_id"), "") or "tool"
+                out_text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+                parts = [{"functionResponse": {"name": name, "response": {"result": out_text}}}]
+                if contents and contents[-1]["role"] == "user" and any("functionResponse" in p for p in contents[-1]["parts"]):
+                    contents[-1]["parts"].extend(parts)
+                else:
+                    contents.append({"role": "user", "parts": parts})
+                continue
+            # user
+            parts = []
+            if isinstance(content, str) and content:
+                parts.append({"text": content})
+            elif isinstance(content, list):
+                for c in content:
+                    if isinstance(c, dict) and c.get("type") in ("text", "input_text") and c.get("text"):
+                        parts.append({"text": c["text"]})
+            if parts:
+                contents.append({"role": "user", "parts": parts})
+        if images and contents:
+            for img in load_images(images):
+                contents[-1]["parts"].append({"inline_data": {"mime_type": img.mime, "data": image_b64(img)}})
+        return system_parts, contents
+
     def _payload(self, prompt, images, options=None):
-        parts = []
-        if prompt:
-            parts.append({"text": prompt})
-        for img in load_images(images):
-            parts.append({"inline_data": {"mime_type": img.mime, "data": image_b64(img)}})
-        payload = {"contents": [{"role": "user", "parts": parts}]}
+        opts = options if isinstance(options, dict) else {}
+        messages = opts.get("messages")
+        tools = opts.get("tools")
+        tool_choice = opts.get("tool_choice")
+        if isinstance(messages, list) and messages:
+            system_parts, contents = self._build_native_contents(messages, images)
+            payload = {"contents": contents}
+            if system_parts:
+                payload["systemInstruction"] = {"parts": system_parts}
+        else:
+            parts = []
+            if prompt:
+                parts.append({"text": prompt})
+            for img in load_images(images):
+                parts.append({"inline_data": {"mime_type": img.mime, "data": image_b64(img)}})
+            payload = {"contents": [{"role": "user", "parts": parts}]}
+
+        if isinstance(tools, list) and tools and tool_choice != "none":
+            decls = []
+            for t in tools:
+                if not isinstance(t, dict):
+                    continue
+                fn = t.get("function", t) if t.get("type") == "function" else t
+                name = fn.get("name")
+                if not name:
+                    continue
+                decl = {"name": name, "description": fn.get("description") or ""}
+                params = fn.get("parameters")
+                if isinstance(params, dict) and params:
+                    decl["parameters"] = self._clean_schema(params)
+                decls.append(decl)
+            if decls:
+                payload["tools"] = [{"functionDeclarations": decls}]
+                fc_cfg = {"mode": "AUTO"}
+                if tool_choice == "required":
+                    fc_cfg = {"mode": "ANY"}
+                elif isinstance(tool_choice, dict):
+                    fn_name = tool_choice.get("function", {}).get("name")
+                    if fn_name:
+                        fc_cfg = {"mode": "ANY", "allowedFunctionNames": [fn_name]}
+                payload["toolConfig"] = {"functionCallingConfig": fc_cfg}
+        elif tool_choice == "none" and tools:
+            payload["toolConfig"] = {"functionCallingConfig": {"mode": "NONE"}}
+
         gen_cfg = {}
-        if isinstance(options, dict):
-            if options.get("temperature") is not None:
-                gen_cfg["temperature"] = options["temperature"]
-            if options.get("max_tokens") is not None:
-                gen_cfg["maxOutputTokens"] = options["max_tokens"]
-            if options.get("stop"):
-                stop = options["stop"]
-                gen_cfg["stopSequences"] = [stop] if isinstance(stop, str) else list(stop)
-            rf = options.get("response_format")
-            if isinstance(rf, dict):
-                rf_type = rf.get("type")
-                if rf_type in ("json_object", "json_schema"):
-                    gen_cfg["responseMimeType"] = "application/json"
-                    if rf_type == "json_schema" and isinstance(rf.get("json_schema"), dict):
-                        schema = rf["json_schema"].get("schema")
-                        if isinstance(schema, dict):
-                            gen_cfg["responseSchema"] = schema
+        if opts.get("temperature") is not None:
+            gen_cfg["temperature"] = opts["temperature"]
+        if opts.get("max_tokens") is not None:
+            gen_cfg["maxOutputTokens"] = opts["max_tokens"]
+        if opts.get("stop"):
+            stop = opts["stop"]
+            gen_cfg["stopSequences"] = [stop] if isinstance(stop, str) else list(stop)
+        rf = opts.get("response_format")
+        if isinstance(rf, dict):
+            rf_type = rf.get("type")
+            if rf_type in ("json_object", "json_schema"):
+                gen_cfg["responseMimeType"] = "application/json"
+                if rf_type == "json_schema" and isinstance(rf.get("json_schema"), dict):
+                    schema = rf["json_schema"].get("schema")
+                    if isinstance(schema, dict):
+                        gen_cfg["responseSchema"] = self._clean_schema(schema)
         if gen_cfg:
             payload["generationConfig"] = gen_cfg
         return payload
@@ -230,10 +352,12 @@ class GeminiApiProvider(Provider):
                              status=502, retryable=True)
 
     @staticmethod
-    def _extract_text(data):
+    def _extract_parts(data):
+        """Return (text, tool_calls) from a Gemini generateContent response."""
         if not isinstance(data, dict):
-            return ""
+            return "", []
         texts = []
+        tool_calls = []
         candidates = data.get("candidates")
         if isinstance(candidates, list):
             for candidate in candidates:
@@ -242,10 +366,30 @@ class GeminiApiProvider(Provider):
                 content = candidate.get("content")
                 if not isinstance(content, dict):
                     continue
-                for part in content.get("parts") or []:
-                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                for idx, part in enumerate(content.get("parts") or []):
+                    if not isinstance(part, dict):
+                        continue
+                    if isinstance(part.get("text"), str):
                         texts.append(part["text"])
-        return "".join(texts)
+                    elif isinstance(part.get("functionCall"), dict):
+                        fc = part["functionCall"]
+                        name = str(fc.get("name") or "")
+                        if name:
+                            args = fc.get("args") or {}
+                            tool_calls.append({
+                                "id": f"call_{hashlib.sha256(f'{idx}:{name}:{json.dumps(args, sort_keys=True)}'.encode()).hexdigest()[:12]}",
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": json.dumps(args, ensure_ascii=False),
+                                },
+                            })
+        return "".join(texts), tool_calls
+
+    @classmethod
+    def _extract_text(cls, data):
+        text, _ = cls._extract_parts(data)
+        return text
 
     def _block_reason(self, data):
         if not isinstance(data, dict):
@@ -284,14 +428,21 @@ class GeminiApiProvider(Provider):
                 if isinstance(data, dict) and data.get("error"):
                     raise self._error_from_event(
                         data["error"], getattr(resp, "headers", None))
-                text = self._extract_text(data)
-                if not text:
+                text, tool_calls = self._extract_parts(data)
+                if not text and not tool_calls:
                     reason = self._block_reason(data)
                     if reason:
                         raise ProviderError(f"Gemini API blocked the request: {reason}",
                                             status=502, retryable=False)
                     raise ProviderError("Gemini API returned an empty response",
                                         status=502, retryable=False)
+                if tool_calls:
+                    return ProviderResult(
+                        text=text,
+                        tool_calls=tool_calls,
+                        finish_reason="tool_calls",
+                        model=model,
+                    )
                 return text
             except Exception as exc:
                 err = self._wrap_exception(exc)
@@ -348,10 +499,13 @@ class GeminiApiProvider(Provider):
                     if isinstance(item, dict) and item.get("error"):
                         raise self._error_from_event(
                             item["error"], getattr(resp, "headers", None))
-                    text = self._extract_text(item)
+                    text, tool_calls = self._extract_parts(item)
                     if text:
                         produced = True
                         yield text
+                    if tool_calls:
+                        produced = True
+                        yield {"tool_calls": tool_calls}
                 if not produced:
                     raise ProviderError("Gemini API returned an empty response",
                                         status=502, retryable=False)
@@ -373,10 +527,13 @@ class GeminiApiProvider(Provider):
                 if isinstance(obj, dict) and obj.get("error"):
                     raise self._error_from_event(
                         obj["error"], getattr(resp, "headers", None))
-                text = self._extract_text(obj)
+                text, tool_calls = self._extract_parts(obj)
                 if text:
                     produced = True
                     yield text
+                if tool_calls:
+                    produced = True
+                    yield {"tool_calls": tool_calls}
         if not produced:
             raise ProviderError("Gemini API returned an empty response",
                                 status=502, retryable=False)

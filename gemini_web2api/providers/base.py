@@ -27,6 +27,15 @@ class ImagePart:
     mime: str
 
 
+@dataclass
+class ProviderResult:
+    """Structured inference result supporting text and native tool calls."""
+    text: str = ""
+    tool_calls: list = None
+    finish_reason: str = None
+    model: str = None
+
+
 class Provider:
     """Base class for inference providers.
 
@@ -313,7 +322,12 @@ class CircuitBreaker:
     def _entry(self, name):
         entry = self._state.get(name)
         if entry is None:
-            entry = {"failures": 0, "open_until": 0.0, "opened": False}
+            entry = {
+                "failures": 0,
+                "open_until": 0.0,
+                "opened": False,
+                "last_reason": None,
+            }
             self._state[name] = entry
         return entry
 
@@ -328,13 +342,20 @@ class CircuitBreaker:
 
     def record_success(self, name):
         with self._lock:
-            self._entry(name).update({"failures": 0, "open_until": 0.0, "opened": False})
+            self._entry(name).update({
+                "failures": 0,
+                "open_until": 0.0,
+                "opened": False,
+                "last_reason": None,
+            })
 
-    def record_failure(self, name):
+    def record_failure(self, name, reason: str = None):
         now = self._clock()
         with self._lock:
             entry = self._entry(name)
             entry["failures"] += 1
+            if reason:
+                entry["last_reason"] = reason
             if entry["opened"] or entry["failures"] >= self.threshold:
                 entry["opened"] = True
                 entry["open_until"] = now + self.cooldown
@@ -342,6 +363,10 @@ class CircuitBreaker:
     def reset(self):
         with self._lock:
             self._state.clear()
+
+    def last_reason(self, name):
+        with self._lock:
+            return self._entry(name).get("last_reason")
 
     def snapshot(self, name):
         now = self._clock()
