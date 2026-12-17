@@ -3,6 +3,8 @@ import json
 import time
 import uuid
 import re
+import threading
+import urllib.error
 import urllib.request
 import urllib.parse
 import ssl
@@ -20,6 +22,16 @@ from .config import CONFIG
 _ssl_ctx = None
 _cookie_cache = {"str": "", "sapisid": None, "mtime": 0}
 _httpx_client = None
+_httpx_lock = threading.Lock()
+
+
+class UpstreamChallengeError(RuntimeError):
+    """Upstream returned an anti-bot challenge or redirect (e.g. google.com/sorry)."""
+
+    def __init__(self, message, status=503, retryable=False):
+        super().__init__(message)
+        self.status = status
+        self.retryable = retryable
 
 
 def log(msg: str):
@@ -38,15 +50,37 @@ def _get_ssl_ctx():
 
 def _get_httpx_client():
     global _httpx_client
-    if _httpx_client is None and HAS_HTTPX:
-        proxy = CONFIG.get("proxy")
-        transport = httpx.HTTPTransport(proxy=proxy) if proxy else None
-        # Bounded connect timeout so a dead upstream cannot hang startup
-        # or a request indefinitely; TLS verification stays enabled.
-        timeout_sec = float(CONFIG["request_timeout_sec"])
-        timeout = httpx.Timeout(timeout_sec, connect=min(10.0, timeout_sec))
-        _httpx_client = httpx.Client(transport=transport, timeout=timeout, verify=True)
-    return _httpx_client
+    with _httpx_lock:
+        if _httpx_client is None and HAS_HTTPX:
+            proxy = CONFIG.get("proxy")
+            transport = httpx.HTTPTransport(proxy=proxy) if proxy else None
+            # Bounded connect timeout so a dead upstream cannot hang startup
+            # or a request indefinitely; TLS verification stays enabled.
+            timeout_sec = float(CONFIG.get("request_timeout_sec", 180) or 180)
+            connect_sec = float(CONFIG.get("connect_timeout_sec", 10) or 10)
+            timeout = httpx.Timeout(timeout_sec, connect=min(connect_sec, timeout_sec))
+            _httpx_client = httpx.Client(
+                transport=transport,
+                timeout=timeout,
+                verify=True,
+                follow_redirects=False,
+            )
+        return _httpx_client
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if "google.com/sorry" in (newurl or "").lower():
+            raise UpstreamChallengeError(
+                "Gemini web upstream challenged the request (anti-bot redirect)",
+                status=503,
+                retryable=False,
+            )
+        raise UpstreamChallengeError(
+            f"Gemini web upstream returned unexpected redirect HTTP {code}",
+            status=502,
+            retryable=False,
+        )
 
 
 def _is_bard_rejection(exc) -> bool:
@@ -90,6 +124,8 @@ def _is_retryable(exc) -> bool:
     rejection. Transient network/timeout/5xx/429 failures are retried
     with bounded exponential backoff.
     """
+    if getattr(exc, "retryable", None) is False:
+        return False
     if _is_bard_rejection(exc):
         return False
     status = _http_status_of(exc)
@@ -268,14 +304,11 @@ def generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None
     for attempt in range(attempts):
         try:
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            handlers = [_NoRedirectHandler(), urllib.request.HTTPSHandler(context=ctx)]
             if proxy:
-                opener = urllib.request.build_opener(
-                    urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                    urllib.request.HTTPSHandler(context=ctx)
-                )
-                resp = opener.open(req, timeout=CONFIG["request_timeout_sec"])
-            else:
-                resp = urllib.request.urlopen(req, context=ctx, timeout=CONFIG["request_timeout_sec"])
+                handlers.insert(0, urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+            opener = urllib.request.build_opener(*handlers)
+            resp = opener.open(req, timeout=CONFIG["request_timeout_sec"])
             raw = resp.read().decode("utf-8", errors="replace")
             return extract_response_text(raw)
         except Exception as e:
@@ -308,6 +341,19 @@ def generate_stream(prompt: str, model_id: int, think_mode: int, file_refs: list
     for attempt in range(attempts):
         try:
             with client.stream("POST", url, content=body, headers=headers) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location", "")
+                    if "google.com/sorry" in location.lower():
+                        raise UpstreamChallengeError(
+                            "Gemini web upstream challenged the request (anti-bot redirect)",
+                            status=503,
+                            retryable=False,
+                        )
+                    raise UpstreamChallengeError(
+                        f"Gemini web upstream returned unexpected redirect HTTP {resp.status_code}",
+                        status=502,
+                        retryable=False,
+                    )
                 resp.raise_for_status()
                 buf = ""
                 for chunk in resp.iter_text():
@@ -335,9 +381,10 @@ def generate_stream(prompt: str, model_id: int, think_mode: int, file_refs: list
             if emitted_raw_text:
                 # Partial output was already sent to the client. Retrying
                 # would issue a duplicate inference request and could
-                # splice two different answers together, so stop here.
+                # splice two different answers together, so stop here and
+                # surface the interruption instead of pretending success.
                 log(f"Stream interrupted after partial output: {type(e).__name__}")
-                return
+                raise
             if attempt < attempts - 1 and _is_retryable(e):
                 delay = _retry_delay_sec(attempt, e)
                 log(f"Stream retry {attempt+1}/{attempts} in {delay:.0f}s: {type(e).__name__}")

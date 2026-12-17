@@ -119,6 +119,11 @@ Thinking-depth suffix `@think=0..4` may be appended to any model
 silently substituted with another model). No model is advertised as
 unlimited.
 
+`GET /v1/models` lists exactly what is configured: the built-in web ids
+plus any model you explicitly enable for `gemini_api`,
+`openai_compatible`, or `ollama`. Non-web providers match those ids
+exactly; the gateway never claims a capability it was not configured for.
+
 ## Errors
 
 | HTTP | Meaning | OpenAI `code` |
@@ -128,14 +133,21 @@ unlimited.
 | 403 | Access denied | `insufficient_permissions` |
 | 404 | Unknown endpoint or unknown model | `not_found` / `model...` message |
 | 413 | Body larger than `MAX_REQUEST_BYTES` | `request_too_large` |
-| 429 | Per-key rate limit (`Retry-After` header set) | `rate_limit_exceeded` |
+| 422 | Unprocessable request (e.g. unsupported tool schema) | `invalid_request` |
+| 429 | Per-key rate limit or upstream rate limit (`Retry-After` when known) | `rate_limit_exceeded` |
 | 500 | Internal gateway error | `internal_error` |
 | 502 | Upstream rejected/failed/empty response | `upstream_error` |
-| 503 | At `MAX_CONCURRENT_REQUESTS` (retry shortly) | `service_unavailable` |
+| 503 | At `MAX_CONCURRENT_REQUESTS`, or upstream unavailable (retry shortly) | `service_unavailable` |
 | 504 | Upstream timeout | `upstream_timeout` |
 
 Error messages are sanitised/redacted; the gateway never returns `200`
-with a fabricated answer when inference failed.
+with a fabricated answer when inference failed. Caller errors
+(400/413/422) stop provider fallback immediately; retryable upstream
+failures (429/5xx/timeouts) fall back to the next configured provider
+for the **same model** when `ENABLE_PROVIDER_FALLBACK=true`, then
+surface as `502`/`504` (mapped) or the preserved `429`/`503`/`400`/
+`413`/`422`. `Retry-After` is echoed only when the upstream actually
+sent one (integer seconds, capped).
 
 Streaming failures:
 
@@ -163,6 +175,11 @@ Streaming failures:
 - Upstream retries: bounded exponential backoff honouring `Retry-After`;
   definitive rejections and post-partial-stream failures are **not**
   retried (avoids duplicate inference / spliced answers).
+- Provider fallback (`ENABLE_PROVIDER_FALLBACK`) and the circuit breaker
+  (`PROVIDER_FAILURE_THRESHOLD` / `PROVIDER_COOLDOWN_SECONDS`) only ever
+  move between explicitly configured providers serving the same model id.
+  `GET /ready` reports each provider's real state; no network I/O happens
+  at import or on `/ready`.
 - Conversations are not stored by the gateway; each request is stateless.
   (Data still transits Google's Gemini web service — see SECURITY.md.)
 

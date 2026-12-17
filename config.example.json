@@ -12,5 +12,19 @@
   "cookie_file": null,
   "proxy": null,
   "log_requests": true,
-  "temporary_chats": false
+  "temporary_chats": false,
+  "default_provider": null,
+  "provider_priority": ["gemini_web", "gemini_api", "openai_compatible", "ollama"],
+  "enable_provider_fallback": true,
+  "provider_failure_threshold": 3,
+  "provider_cooldown_seconds": 60,
+  "connect_timeout_sec": 10,
+  "gemini_api_key": null,
+  "gemini_api_base_url": "https://generativelanguage.googleapis.com",
+  "gemini_api_models": [],
+  "openai_compatible_base_url": null,
+  "openai_compatible_api_key": null,
+  "openai_compatible_models": [],
+  "ollama_base_url": null,
+  "ollama_models": []
 }

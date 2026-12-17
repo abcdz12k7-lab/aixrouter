@@ -34,7 +34,8 @@ Model:     gemini-3.5-flash-thinking
 | Health | `GET /` only | Public `GET /health`, `GET /ready`, `GET /` service info |
 | Limits | Unbounded threads/body | Per-key rate limit, max concurrency, max body size, upstream timeouts + bounded exponential-backoff retries (no retry after a partial stream or a definitive upstream rejection) |
 | CORS | `Access-Control-Allow-Origin: *` always | Deny by default; only `ALLOWED_ORIGINS` you configure |
-| Errors | Ad-hoc shapes, raw exception text | OpenAI/Google-shaped, sanitised errors (400/401/403/404/413/429/500/502/503/504); unknown models → 404 instead of silently serving Flash |
+| Errors | Ad-hoc shapes, raw exception text | OpenAI/Google-shaped, sanitised errors (400/401/403/404/413/422/429/500/502/503/504); unknown models → 404 instead of silently serving Flash; `Retry-After` only when the upstream actually sent one |
+| Providers | Gemini web only | Pluggable providers — `gemini_web`, official `gemini_api`, `openai_compatible`, `ollama` — with priority routing, opt-in fallback (same model only), circuit breaker, and honest readiness reporting |
 | Deploy | Local `python gemini_web2api.py` | `render.yaml` Blueprint, hardened non-root `Dockerfile`, `.env.example`, deployment/testing/client docs |
 | Logging | Request line incl. `?key=` | Query strings and secrets redacted; prompt contents never logged (lengths only) |
 
@@ -134,6 +135,14 @@ win over both. Full template: [.env.example](.env.example).
 | `MAX_REQUEST_BYTES` | `2097152` | Body cap → `413` |
 | `ALLOWED_ORIGINS` | *(empty = CORS off)* | Trusted browser origins |
 | `ENABLE_STREAMING` / `ENABLE_TOOL_CALLING` | `true` | Feature switches |
+| `DEFAULT_PROVIDER` | *(unset)* | Route moved first when configured and supporting the model |
+| `PROVIDER_PRIORITY` | `gemini_web,gemini_api,openai_compatible,ollama` | Fallback order (unknown names rejected at startup) |
+| `ENABLE_PROVIDER_FALLBACK` | `true` | `false` = first route only |
+| `PROVIDER_FAILURE_THRESHOLD` / `PROVIDER_COOLDOWN_SECONDS` | `3` / `60` | Circuit breaker open after N failures, cooldown seconds |
+| `CONNECT_TIMEOUT` | `10` | TCP connect timeout seconds |
+| `GEMINI_API_KEY` | *(unset)* | Enables the official `gemini_api` provider (header-only auth) |
+| `OPENAI_COMPATIBLE_BASE_URL` / `_API_KEY` / `_MODELS` | *(unset)* | Enables the `openai_compatible` provider |
+| `OLLAMA_BASE_URL` / `OLLAMA_MODELS` | *(unset)* | Enables the local `ollama` provider |
 
 \* Render blueprint defaults; code defaults preserve upstream config values.
 
@@ -143,6 +152,30 @@ win over both. Full template: [.env.example](.env.example).
 cloud hosting** — the cloud deployment is intentionally anonymous-mode;
 Pro routing requires a paid-subscription cookie and is a local/self-hosted
 option only (see upstream README section in [README.upstream.md](README.upstream.md)).
+
+## Providers and fallback
+
+Requests resolve to a **provider route** per model; only explicitly
+configured providers are ever called (nothing dials the network at import
+or on `/ready`):
+
+| Provider | Enabled by | Models |
+|---|---|---|
+| `gemini_web` | always (anonymous Gemini web) | the 9 built-in `gemini-*` ids |
+| `gemini_api` | `GEMINI_API_KEY` set | `GEMINI_API_MODELS` (exact ids) |
+| `openai_compatible` | `OPENAI_COMPATIBLE_BASE_URL` set | `OPENAI_COMPATIBLE_MODELS` (exact ids) |
+| `ollama` | `OLLAMA_BASE_URL` set | `OLLAMA_MODELS` (exact ids) |
+
+- **Order:** `DEFAULT_PROVIDER` (if configured/supported) first, then `PROVIDER_PRIORITY`.
+- **Fallback** (`ENABLE_PROVIDER_FALLBACK=true`, default): on a retryable
+  provider failure the *same requested model* is tried on the next
+  configured route; caller errors (400/413/422) stop immediately without
+  penalty; `false` restricts dispatch to the first route.
+- **Circuit breaker:** `PROVIDER_FAILURE_THRESHOLD` consecutive failures open
+  the provider for `PROVIDER_COOLDOWN_SECONDS`, then half-open probes;
+  streaming counts as success only when the stream completes normally.
+- Failures surface as `502` (or the mapped 408/429/5xx) — never a fake
+  `200`; `/ready` reports each provider's real state.
 
 ## Endpoints
 

@@ -12,6 +12,12 @@ from collections import deque
 from urllib.parse import parse_qs, urlparse
 
 from .config import CONFIG, auth_required
+from .providers.base import (
+    http_status_of,
+    is_caller_error,
+    is_timeout as _is_upstream_timeout,
+    retry_after_header_value,
+)
 
 
 class RequestTooLargeError(ValueError):
@@ -179,14 +185,25 @@ def safe_error_message(exc, default="upstream error"):
 def is_timeout_error(exc):
     name = type(exc).__name__.lower()
     text = str(exc).lower()
-    return ("timeout" in name or "timed out" in text or "timeout" in text)
+    return (_is_upstream_timeout(exc) or "timeout" in name
+            or "timed out" in text or "timeout" in text)
 
 
 def upstream_error_status(exc):
     """Map an upstream exception to (http_status, safe_message)."""
     if is_timeout_error(exc):
         return 504, "upstream request timed out"
+    status = http_status_of(exc)
+    if status in (408, 504):
+        return 504, "upstream request timed out"
+    if status in (429, 503) or is_caller_error(exc):
+        return status, f"upstream error: {safe_error_message(exc)}"
     return 502, f"upstream error: {safe_error_message(exc)}"
+
+
+def upstream_retry_after(exc, max_seconds=3600):
+    """Return a safe integer Retry-After header value, or None."""
+    return retry_after_header_value(exc, max_seconds=max_seconds)
 
 
 def strip_query(path):

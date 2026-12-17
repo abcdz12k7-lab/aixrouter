@@ -1,11 +1,13 @@
 """Multimodal: Scotty resumable upload for Gemini image input."""
-import json
 import base64
-import urllib.request
-import urllib.parse
-import time
-import ssl
+import ipaddress
+import json
 import re
+import socket
+import ssl
+import time
+import urllib.parse
+import urllib.request
 from urllib.parse import urlparse
 
 from .config import CONFIG
@@ -152,24 +154,67 @@ def upload_image(image_bytes: bytes, filename: str = "image.png", mime_type: str
     return file_ref
 
 
+_MAX_IMAGE_FETCH_BYTES = 10 * 1024 * 1024
+
+
+def is_safe_public_url(url: str) -> bool:
+    """Return True only if URL is http(s) pointing to a public non-local IP."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.strip().lower()
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost") or host.endswith(".local"):
+        return False
+    try:
+        addr_info = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not addr_info:
+        return False
+    for _family, _type, _proto, _canon, sockaddr in addr_info:
+        ip_str = sockaddr[0].split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+            return False
+    return True
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_safe_public_url(newurl):
+            raise urllib.error.URLError("redirect to unsafe or private address blocked")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch_image_bytes(url: str) -> bytes:
-    """Fetch image from URL."""
+    """Fetch image from a public HTTP(S) URL with SSRF and size protections."""
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         log(f"Image fetch skipped for unsupported URL scheme: {parsed.scheme or 'none'}")
         return b""
+    if not is_safe_public_url(url):
+        log("Image fetch blocked: non-public or unresolvable target host")
+        return b""
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         proxy = CONFIG.get("proxy")
+        handlers = [_SafeRedirectHandler(), urllib.request.HTTPSHandler(context=_get_ssl_ctx())]
         if proxy:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                urllib.request.HTTPSHandler(context=_get_ssl_ctx()),
-            )
-            resp = opener.open(req, timeout=30)
-        else:
-            resp = urllib.request.urlopen(req, context=_get_ssl_ctx(), timeout=30)
-        return resp.read()
+            handlers.insert(0, urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        opener = urllib.request.build_opener(*handlers)
+        resp = opener.open(req, timeout=30)
+        data = resp.read(_MAX_IMAGE_FETCH_BYTES + 1)
+        if len(data) > _MAX_IMAGE_FETCH_BYTES:
+            log("Image fetch blocked: response exceeded 10MB limit")
+            return b""
+        return data
     except Exception as e:
         log(f"Image fetch failed: {e}")
         return b""

@@ -6,7 +6,7 @@ import uuid
 import re
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from . import __version__
 from .cloud import (
@@ -18,11 +18,14 @@ from .cloud import (
     safe_error_message,
     strip_query,
     upstream_error_status,
+    upstream_retry_after,
 )
 from .config import CONFIG
 from .gemini import HAS_HTTPX, generate, generate_stream, log
 from .models import MODELS, resolve_model
 from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
+from .providers import ProviderError, get_registry
+from .providers.base import is_caller_error
 from .tools import google_contents_to_prompt, messages_to_prompt, parse_google_function_calls, parse_tool_calls
 
 _ERROR_TYPES = {
@@ -30,7 +33,9 @@ _ERROR_TYPES = {
     401: ("authentication_error", "invalid_api_key"),
     403: ("permission_error", "insufficient_permissions"),
     404: ("invalid_request_error", "not_found"),
+    405: ("invalid_request_error", "method_not_allowed"),
     413: ("invalid_request_error", "request_too_large"),
+    422: ("invalid_request_error", "invalid_request"),
     429: ("rate_limit_error", "rate_limit_exceeded"),
     500: ("server_error", "internal_error"),
     502: ("server_error", "upstream_error"),
@@ -43,7 +48,9 @@ _GOOGLE_STATUSES = {
     401: "UNAUTHENTICATED",
     403: "PERMISSION_DENIED",
     404: "NOT_FOUND",
+    405: "INVALID_ARGUMENT",
     413: "INVALID_ARGUMENT",
+    422: "INVALID_ARGUMENT",
     429: "RESOURCE_EXHAUSTED",
     500: "INTERNAL",
     502: "UNAVAILABLE",
@@ -83,6 +90,152 @@ def _upload_images(images: list) -> list:
     return file_refs if file_refs else None
 
 
+def _provider_routes(resolved):
+    """Ordered routes to try for one request, honoring fallback + breaker."""
+    routes = list(resolved.routes)
+    if not routes:
+        return []
+    if not CONFIG.get("enable_provider_fallback", True):
+        return routes[:1]
+    breaker = get_registry().breaker
+    available = [r for r in routes if breaker.allow(r.provider.name)]
+    # If every route is open, still probe the first rather than returning a
+    # synthetic failure; success closes the circuit again.
+    return available or routes[:1]
+
+
+def _close_stream(gen):
+    close = getattr(gen, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _iter_text_deltas(gen):
+    """Stream text deltas; reject non-text provider output as a failure."""
+    for delta in gen:
+        if delta is None or delta == "":
+            continue
+        if not isinstance(delta, str):
+            raise ProviderError(
+                "provider returned a non-text stream delta",
+                status=502, retryable=True)
+        yield delta
+
+
+def _tracked_remainder(gen, provider_name):
+    breaker = get_registry().breaker
+    try:
+        yield from gen
+    except Exception as exc:
+        if not is_caller_error(exc):
+            breaker.record_failure(provider_name)
+        raise
+    else:
+        breaker.record_success(provider_name)
+    finally:
+        _close_stream(gen)
+
+
+def _call_provider_generate(provider, model, prompt, images, options=None):
+    if options:
+        try:
+            return provider.generate(model, prompt, images, options=options)
+        except TypeError as exc:
+            if "options" not in str(exc):
+                raise
+    return provider.generate(model, prompt, images)
+
+
+def _call_provider_stream(provider, model, prompt, images, options=None):
+    if options:
+        try:
+            return provider.generate_stream(model, prompt, images, options=options)
+        except TypeError as exc:
+            if "options" not in str(exc):
+                raise
+    return provider.generate_stream(model, prompt, images)
+
+
+def _run_provider_generate(resolved, prompt, images, options=None, request_id=None):
+    """Non-streaming dispatch with same-model provider fallback."""
+    registry = get_registry()
+    routes = _provider_routes(resolved)
+    last_exc = None
+    for idx, route in enumerate(routes):
+        t0 = time.monotonic()
+        try:
+            text = _call_provider_generate(route.provider, route.model, prompt, images, options)
+            if not isinstance(text, str) or not text.strip():
+                raise ProviderError(
+                    f"provider {route.provider_name} returned an empty response",
+                    status=502, retryable=False)
+        except Exception as exc:
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            if is_caller_error(exc):
+                raise
+            registry.breaker.record_failure(route.provider.name)
+            last_exc = exc
+            log(f"req={request_id or '-'} provider={route.provider_name} model={route.model} "
+                f"status=error err={type(exc).__name__} latency_ms={latency_ms}")
+            if idx < len(routes) - 1:
+                log(f"Provider {route.provider_name} failed ({type(exc).__name__}); trying fallback")
+                continue
+            raise
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        registry.breaker.record_success(route.provider.name)
+        log(f"req={request_id or '-'} provider={route.provider_name} model={route.model} "
+            f"status=ok latency_ms={latency_ms}")
+        return text
+    if last_exc is not None:
+        raise last_exc
+    raise ProviderError("no provider configured for requested model", status=503, retryable=False)
+
+
+def _start_provider_stream(resolved, prompt, images, options=None, request_id=None):
+    """Prime a streaming route until its first delta or pre-content failure.
+
+    Returns ``(remainder_generator, first_delta)``. A failed route is only
+    retried on another same-model provider while nothing has been emitted.
+    Failures after the first delta are surfaced in-band and never fall back.
+    """
+    registry = get_registry()
+    routes = _provider_routes(resolved)
+    last_exc = None
+    for idx, route in enumerate(routes):
+        gen = None
+        t0 = time.monotonic()
+        try:
+            gen = _call_provider_stream(route.provider, route.model, prompt, images, options)
+            first_delta = next(gen, None)
+            if not isinstance(first_delta, str) or not first_delta.strip():
+                raise ProviderError(
+                    f"provider {route.provider_name} returned an empty stream",
+                    status=502, retryable=False)
+        except Exception as exc:
+            _close_stream(gen)
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            if is_caller_error(exc):
+                raise
+            registry.breaker.record_failure(route.provider.name)
+            last_exc = exc
+            log(f"req={request_id or '-'} provider={route.provider_name} model={route.model} "
+                f"stream_start=error err={type(exc).__name__} latency_ms={latency_ms}")
+            if idx < len(routes) - 1:
+                log(f"Provider {route.provider_name} stream failed ({type(exc).__name__}); trying fallback")
+                continue
+            raise
+        ttft_ms = int((time.monotonic() - t0) * 1000)
+        log(f"req={request_id or '-'} provider={route.provider_name} model={route.model} "
+            f"stream_start=ok ttft_ms={ttft_ms}")
+        return _tracked_remainder(gen, route.provider.name), first_delta
+    if last_exc is not None:
+        raise last_exc
+    raise ProviderError("no provider configured for requested model", status=503, retryable=False)
+
+
 class GeminiHandler(BaseHTTPRequestHandler):
     # HTTP/1.0 (one request per connection): SSE responses have no
     # Content-Length, so the connection must close at end-of-stream for
@@ -98,6 +251,22 @@ class GeminiHandler(BaseHTTPRequestHandler):
         log(f"{client_ip} {redact(text, max_len=500)}")
 
     # -- response helpers -------------------------------------------------
+
+    def _request_id(self):
+        rid = getattr(self, "_req_id", None)
+        if rid:
+            return rid
+        incoming = ""
+        try:
+            incoming = (self.headers.get("X-Request-Id") or "").strip()
+        except Exception:
+            incoming = ""
+        if incoming and re.fullmatch(r"[A-Za-z0-9._\-]{1,64}", incoming):
+            rid = incoming
+        else:
+            rid = f"req_{uuid.uuid4().hex[:12]}"
+        self._req_id = rid
+        return rid
 
     def _cors_origin(self):
         return cors_allow_origin(self.headers.get("Origin", ""),
@@ -118,6 +287,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self._send_cors_headers()
+        self.send_header("X-Request-Id", self._request_id())
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         if extra_headers:
@@ -129,19 +299,34 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return
         self.wfile.write(body)
 
-    def _send_error(self, message, status, google=False, extra_headers=None):
+    def _send_error(self, message, status, google=False, extra_headers=None, param=None):
         message = redact(message)
         if google:
             body = {"error": {"code": status, "message": message,
                               "status": _GOOGLE_STATUSES.get(status, "UNKNOWN")}}
         else:
             err_type, code = _ERROR_TYPES.get(status, ("server_error", "internal_error"))
-            body = {"error": {"message": message, "type": err_type, "code": code}}
+            body = {"error": {"message": message, "type": err_type, "code": code, "param": param}}
         self.send_json(body, status, extra_headers=extra_headers)
+
+    def _send_method_not_allowed(self, allowed="GET, POST, OPTIONS"):
+        path = self._route_path()
+        self._send_error(
+            f"method {self.command} not allowed for {path}",
+            405,
+            google=path.startswith("/v1beta"),
+            extra_headers={"Allow": allowed},
+        )
 
     def _send_upstream_error(self, exc, google=False):
         status, message = upstream_error_status(exc)
-        self._send_error(message, status, google=google)
+        extra_headers = None
+        if status in (429, 503):
+            retry_after = upstream_retry_after(exc)
+            if retry_after is not None:
+                extra_headers = {"Retry-After": retry_after}
+        self._send_error(message, status, google=google,
+                         extra_headers=extra_headers)
 
     def _model_error(self, err, google=False):
         """Map a resolve_model error to 404 (unknown) or 400 (invalid)."""
@@ -153,6 +338,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Request-Id", self._request_id())
         self._send_cors_headers()
         self.end_headers()
 
@@ -277,16 +463,26 @@ class GeminiHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self.send_response(204)
+        self.send_header("X-Request-Id", self._request_id())
         origin = self._cors_origin()
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers",
-                             "Authorization, Content-Type, x-api-key, x-goog-api-key")
+                             "Authorization, Content-Type, x-api-key, x-goog-api-key, X-Request-Id")
             self.send_header("Access-Control-Max-Age", "600")
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def do_PUT(self):
+        self._send_method_not_allowed()
+
+    def do_DELETE(self):
+        self._send_method_not_allowed()
+
+    def do_PATCH(self):
+        self._send_method_not_allowed()
 
     def do_HEAD(self):
         self._head_only = True
@@ -303,6 +499,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 self.send_json({"status": "healthy"})
                 return
             if path == "/ready":
+                registry = get_registry()
                 self.send_json({
                     "status": "ready",
                     "version": __version__,
@@ -310,6 +507,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                         "streaming": "httpx" if HAS_HTTPX else "buffered",
                         "tool_calling": bool(CONFIG.get("enable_tool_calling", True)),
                     },
+                    "providers": registry.provider_summary(),
                     "uptime_sec": int(time.monotonic() - _START_TIME),
                 })
                 return
@@ -328,17 +526,55 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 if not self._check_rate_limit():
                     return
                 if path == "/v1/models":
-                    self.send_json({"object": "list", "data": [
-                        {"id": n, "object": "model", "created": 1700000000,
-                         "owned_by": "google", "description": c["desc"]}
-                        for n, c in MODELS.items()
-                    ]})
-                elif path.startswith("/v1beta/models"):
-                    self.send_json({"models": [
-                        {"name": f"models/{n}", "displayName": n, "description": c["desc"],
-                         "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]}
-                        for n, c in MODELS.items()
-                    ]})
+                    data = [
+                        {"id": item["id"], "object": "model", "created": item["created"],
+                         "owned_by": item["owned_by"], "description": item["description"]}
+                        for item in get_registry().catalog().values()
+                    ]
+                    self.send_json({"object": "list", "data": data})
+                elif path.startswith("/v1/models/"):
+                    raw_id = path[len("/v1/models/"):]
+                    model_id = unquote(raw_id)
+                    item = None
+                    if raw_id and "/" not in raw_id:
+                        item = get_registry().catalog().get(model_id)
+                    if item is None:
+                        self._send_error(f"model not found: {model_id}", 404)
+                    else:
+                        self.send_json({
+                            "id": item["id"], "object": "model",
+                            "created": item["created"], "owned_by": item["owned_by"],
+                            "description": item["description"],
+                            "providers": list(item.get("providers") or []),
+                        })
+                elif path == "/v1beta/models":
+                    models = []
+                    for item in get_registry().catalog().values():
+                        mid = item["id"]
+                        models.append({
+                            "name": f"models/{mid}",
+                            "displayName": mid,
+                            "description": item["description"],
+                            "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+                        })
+                    self.send_json({"models": models})
+                elif path.startswith("/v1beta/models/"):
+                    raw_id = path[len("/v1beta/models/"):]
+                    model_id = unquote(raw_id)
+                    item = None
+                    if raw_id and "/" not in raw_id:
+                        item = get_registry().catalog().get(model_id)
+                    if item is None:
+                        self._send_error(f"models/{model_id} is not found", 404, google=True)
+                    else:
+                        self.send_json({
+                            "name": f"models/{item['id']}",
+                            "displayName": item["id"],
+                            "description": item["description"],
+                            "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+                        })
+                elif path in ("/v1/chat/completions", "/v1/responses"):
+                    self._send_method_not_allowed("POST, OPTIONS")
                 else:
                     self._send_error("not found", 404,
                                      google=path.startswith("/v1beta"))
@@ -359,7 +595,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 if not self._check_rate_limit():
                     return
             if path in ("/v1/chat/completions", "/v1/responses") \
-                    or ":generateContent" in path:
+                    or ":generateContent" in path or ":streamGenerateContent" in path:
                 if not self._acquire_slot():
                     return
                 slot_acquired = True
@@ -380,6 +616,9 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 self._handle_google_generate(body, stream=True)
             elif ":generateContent" in path:
                 self._handle_google_generate(body, stream=False)
+            elif path in ("/health", "/ready", "/", "/v1/models", "/v1beta/models") \
+                    or path.startswith("/v1/models/") or path.startswith("/v1beta/models/"):
+                self._send_method_not_allowed("GET, HEAD, OPTIONS")
             else:
                 self._send_error("not found", 404, google=is_google)
         except (BrokenPipeError, ConnectionResetError):
@@ -394,6 +633,44 @@ class GeminiHandler(BaseHTTPRequestHandler):
             if slot_acquired:
                 self._release_slot()
 
+    def _extract_generation_options(self, req: dict, is_responses: bool = False):
+        """Validate and extract optional generation parameters.
+
+        Returns (options_dict, error_tuple_or_none) where error_tuple is (msg, param).
+        """
+        options = {}
+        if "temperature" in req and req["temperature"] is not None:
+            temp = req["temperature"]
+            if isinstance(temp, bool) or not isinstance(temp, (int, float)) or not (0.0 <= float(temp) <= 2.0):
+                return None, ("temperature must be a number between 0 and 2", "temperature")
+            options["temperature"] = float(temp)
+
+        max_key = "max_output_tokens" if is_responses else (
+            "max_completion_tokens" if "max_completion_tokens" in req else "max_tokens"
+        )
+        if max_key in req and req[max_key] is not None:
+            mt = req[max_key]
+            if isinstance(mt, bool) or not isinstance(mt, int) or mt < 1:
+                return None, (f"{max_key} must be a positive integer", max_key)
+            options["max_tokens"] = mt
+
+        if "stop" in req and req["stop"] is not None:
+            stop = req["stop"]
+            if isinstance(stop, str):
+                options["stop"] = stop
+            elif isinstance(stop, list) and all(isinstance(s, str) for s in stop):
+                options["stop"] = stop[:4]
+            else:
+                return None, ("stop must be a string or list of strings", "stop")
+
+        if "response_format" in req and req["response_format"] is not None:
+            rf = req["response_format"]
+            if not isinstance(rf, dict) or rf.get("type") not in ("text", "json_object", "json_schema"):
+                return None, ("response_format.type must be text, json_object, or json_schema", "response_format")
+            options["response_format"] = rf
+
+        return options, None
+
     # ─── /v1/chat/completions ─────────────────────────────────────────────────
 
     def _handle_chat(self, body: bytes):
@@ -401,20 +678,29 @@ class GeminiHandler(BaseHTTPRequestHandler):
         if req is None:
             self._send_error("invalid JSON", 400)
             return
-        model_name, model_id, think_mode, err, extra_fields = resolve_model(
-            req.get("model", CONFIG["default_model"]))
-        if err:
-            self._model_error(err)
+        resolved = get_registry().resolve(req.get("model", CONFIG["default_model"]))
+        if resolved.error:
+            self._model_error(resolved.error)
             return
+        model_name = resolved.name
         if "messages" in req and not isinstance(req.get("messages"), list):
-            self._send_error("messages must be a list", 400)
+            self._send_error("messages must be a list", 400, param="messages")
+            return
+        messages = req.get("messages", [])
+        if any(not isinstance(m, dict) for m in messages):
+            self._send_error("each message must be a JSON object", 422, param="messages")
+            return
+
+        options, opt_err = self._extract_generation_options(req, is_responses=False)
+        if opt_err:
+            self._send_error(opt_err[0], 422, param=opt_err[1])
             return
 
         tools = req.get("tools") if CONFIG.get("enable_tool_calling", True) else None
         tool_choice = req.get("tool_choice", "auto")
-        prompt, images = messages_to_prompt(req.get("messages", []), tools, tool_choice)
+        prompt, images = messages_to_prompt(messages, tools, tool_choice)
         if not prompt.strip():
-            self._send_error("empty prompt", 400)
+            self._send_error("empty prompt", 400, param="messages")
             return
 
         stream = bool(req.get("stream", False))
@@ -422,25 +708,25 @@ class GeminiHandler(BaseHTTPRequestHandler):
             self._send_error("streaming is disabled on this gateway", 400)
             return
         cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
-        try:
-            file_refs = _upload_images(images)
-        except RuntimeError as e:
-            self._send_upstream_error(e)
-            return
+        req_id = self._request_id()
 
         if stream and (not tools or tool_choice == "none"):
             # Prime the upstream stream before sending SSE headers so an
             # upstream failure before any content is a normal JSON error
             # (502/504) instead of a silent empty 200 stream.
             try:
-                gen = generate_stream(prompt, model_id, think_mode, file_refs, extra_fields)
-                first_delta = next(gen, None)
+                gen, first_delta = _start_provider_stream(
+                    resolved, prompt, images, options=options, request_id=req_id)
             except (BrokenPipeError, ConnectionResetError):
                 return
             except Exception as e:
                 self._send_upstream_error(e)
                 return
-            self._start_sse()
+            try:
+                self._start_sse()
+            except Exception:
+                _close_stream(gen)
+                raise
 
             def write_chunk(delta_obj, finish=None):
                 chunk = {"id": cid, "object": "chat.completion.chunk",
@@ -454,7 +740,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 write_chunk({"role": "assistant"})
                 if first_delta is not None:
                     write_chunk({"content": first_delta})
-                for delta in gen:
+                for delta in _iter_text_deltas(gen):
                     write_chunk({"content": delta})
                 write_chunk({}, "stop")
                 self.wfile.write(b"data: [DONE]\n\n")
@@ -473,10 +759,13 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 except Exception:
                     pass
+            finally:
+                _close_stream(gen)
             return
 
         try:
-            text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
+            text = _run_provider_generate(
+                resolved, prompt, images, options=options, request_id=req_id)
         except Exception as e:
             self._send_upstream_error(e)
             return
@@ -512,11 +801,11 @@ class GeminiHandler(BaseHTTPRequestHandler):
         if req is None:
             self._send_error("invalid JSON", 400)
             return
-        model_name, model_id, think_mode, err, extra_fields = resolve_model(
-            req.get("model", CONFIG["default_model"]))
-        if err:
-            self._model_error(err)
+        resolved = get_registry().resolve(req.get("model", CONFIG["default_model"]))
+        if resolved.error:
+            self._model_error(resolved.error)
             return
+        model_name = resolved.name
         if req.get("stream") and not CONFIG.get("enable_streaming", True):
             self._send_error("streaming is disabled on this gateway", 400)
             return
@@ -564,6 +853,11 @@ class GeminiHandler(BaseHTTPRequestHandler):
             tools = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": t.get("parameters", {})}}
                      if t.get("type") == "function" and "function" not in t else t for t in tools]
 
+        options, opt_err = self._extract_generation_options(req, is_responses=True)
+        if opt_err:
+            self._send_error(opt_err[0], 422, param=opt_err[1])
+            return
+
         tool_choice = req.get("tool_choice", "auto")
         prompt, images = messages_to_prompt(messages, tools, tool_choice)
         if not prompt.strip():
@@ -571,8 +865,8 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            file_refs = _upload_images(images)
-            text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
+            text = _run_provider_generate(
+                resolved, prompt, images, options=options, request_id=self._request_id())
         except Exception as e:
             self._send_upstream_error(e)
             return
@@ -744,11 +1038,12 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return
         route_path = self._route_path()
         m = re.match(r'/v1beta/models/([^:?]+)', route_path)
-        model_name = m.group(1) if m else CONFIG["default_model"]
-        model_name, model_id, think_mode, err, extra_fields = resolve_model(model_name)
-        if err:
-            self._model_error(err, google=True)
+        requested_model = unquote(m.group(1)) if m else CONFIG["default_model"]
+        resolved = get_registry().resolve(requested_model)
+        if resolved.error:
+            self._model_error(resolved.error, google=True)
             return
+        model_name = resolved.name
 
         tool_config = req.get("toolConfig", {}) or {}
         fc_mode = tool_config.get("functionCallingConfig", {}).get("mode", "AUTO") \
@@ -760,23 +1055,22 @@ class GeminiHandler(BaseHTTPRequestHandler):
             self._send_error("empty content", 400, google=True)
             return
 
-        try:
-            file_refs = _upload_images(images)
-        except RuntimeError as e:
-            self._send_upstream_error(e, google=True)
-            return
         log(f"Google API: model={model_name} stream={stream} tools={has_tools} prompt_len={len(prompt)}")
 
         if stream and not has_tools:
             try:
-                gen = generate_stream(prompt, model_id, think_mode, file_refs, extra_fields)
-                first_delta = next(gen, None)
+                gen, first_delta = _start_provider_stream(
+                    resolved, prompt, images, request_id=self._request_id())
             except (BrokenPipeError, ConnectionResetError):
                 return
             except Exception as e:
                 self._send_upstream_error(e, google=True)
                 return
-            self._start_sse()
+            try:
+                self._start_sse()
+            except Exception:
+                _close_stream(gen)
+                raise
             full_text = ""
 
             def write_google_chunk(delta_text):
@@ -791,9 +1085,7 @@ class GeminiHandler(BaseHTTPRequestHandler):
                 if first_delta:
                     full_text += first_delta
                     write_google_chunk(first_delta)
-                for delta in gen:
-                    if not delta:
-                        continue
+                for delta in _iter_text_deltas(gen):
                     full_text += delta
                     write_google_chunk(delta)
                 final_chunk = {
@@ -821,10 +1113,13 @@ class GeminiHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 except Exception:
                     pass
+            finally:
+                _close_stream(gen)
             return
 
         try:
-            text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
+            text = _run_provider_generate(
+                resolved, prompt, images, request_id=self._request_id())
         except Exception as e:
             self._send_upstream_error(e, google=True)
             return

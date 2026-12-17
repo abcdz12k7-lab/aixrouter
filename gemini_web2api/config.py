@@ -10,10 +10,19 @@ Environment variables (see cloud.apply_env_config):
   APP_NAME, APP_ENV, HOST, PORT, GATEWAY_API_KEYS, GATEWAY_API_KEY,
   REQUIRE_API_KEY, LOG_LEVEL, REQUEST_TIMEOUT, MAX_RETRIES,
   MAX_CONCURRENT_REQUESTS, RATE_LIMIT_PER_MINUTE, MAX_REQUEST_BYTES,
-  ALLOWED_ORIGINS, ENABLE_STREAMING, ENABLE_TOOL_CALLING
+  ALLOWED_ORIGINS, ENABLE_STREAMING, ENABLE_TOOL_CALLING,
+  DEFAULT_PROVIDER, DEFAULT_MODEL, PROVIDER_PRIORITY,
+  ENABLE_PROVIDER_FALLBACK, PROVIDER_FAILURE_THRESHOLD,
+  PROVIDER_COOLDOWN_SECONDS, CONNECT_TIMEOUT,
+  GEMINI_API_KEY, GEMINI_API_BASE_URL, GEMINI_API_MODELS,
+  OPENAI_COMPATIBLE_BASE_URL, OPENAI_COMPATIBLE_API_KEY,
+  OPENAI_COMPATIBLE_MODELS, OLLAMA_BASE_URL, OLLAMA_MODELS
 """
 import json
 import os
+from urllib.parse import urlparse
+
+PROVIDER_NAMES = ("gemini_web", "gemini_api", "openai_compatible", "ollama")
 
 DEFAULT_CONFIG = {
     "port": 8081,
@@ -41,6 +50,22 @@ DEFAULT_CONFIG = {
     "allowed_origins": [],
     "enable_streaming": True,
     "enable_tool_calling": True,
+    # --- Providers: routing, fallback, resilience ---
+    "default_provider": None,
+    "provider_priority": list(PROVIDER_NAMES),
+    "enable_provider_fallback": True,
+    "provider_failure_threshold": 3,
+    "provider_cooldown_seconds": 60,
+    "connect_timeout_sec": 10,
+    # --- Optional providers (all opt-in via env/config; none called unless configured) ---
+    "gemini_api_key": None,
+    "gemini_api_base_url": "https://generativelanguage.googleapis.com",
+    "gemini_api_models": [],
+    "openai_compatible_base_url": None,
+    "openai_compatible_api_key": None,
+    "openai_compatible_models": [],
+    "ollama_base_url": None,
+    "ollama_models": [],
 }
 
 CONFIG = dict(DEFAULT_CONFIG)
@@ -148,6 +173,42 @@ def apply_env_config(config=None):
     tool_calling = _parse_bool(env.get("ENABLE_TOOL_CALLING"))
     if tool_calling is not None:
         config["enable_tool_calling"] = tool_calling
+
+    if env.get("DEFAULT_MODEL"):
+        config["default_model"] = env["DEFAULT_MODEL"].strip()
+    if env.get("DEFAULT_PROVIDER"):
+        config["default_provider"] = env["DEFAULT_PROVIDER"].strip().lower()
+    if env.get("PROVIDER_PRIORITY") is not None and env["PROVIDER_PRIORITY"].strip():
+        config["provider_priority"] = [p.strip().lower() for p in _split_csv(env["PROVIDER_PRIORITY"])]
+    fallback = _parse_bool(env.get("ENABLE_PROVIDER_FALLBACK"))
+    if fallback is not None:
+        config["enable_provider_fallback"] = fallback
+    if env.get("PROVIDER_FAILURE_THRESHOLD"):
+        config["provider_failure_threshold"] = _parse_int_env(
+            "PROVIDER_FAILURE_THRESHOLD", env["PROVIDER_FAILURE_THRESHOLD"])
+    if env.get("PROVIDER_COOLDOWN_SECONDS"):
+        config["provider_cooldown_seconds"] = _parse_int_env(
+            "PROVIDER_COOLDOWN_SECONDS", env["PROVIDER_COOLDOWN_SECONDS"])
+    if env.get("CONNECT_TIMEOUT"):
+        config["connect_timeout_sec"] = _parse_int_env(
+            "CONNECT_TIMEOUT", env["CONNECT_TIMEOUT"])
+
+    if env.get("GEMINI_API_KEY"):
+        config["gemini_api_key"] = env["GEMINI_API_KEY"].strip()
+    if env.get("GEMINI_API_BASE_URL"):
+        config["gemini_api_base_url"] = env["GEMINI_API_BASE_URL"].strip()
+    if "GEMINI_API_MODELS" in env:
+        config["gemini_api_models"] = _split_csv(env["GEMINI_API_MODELS"])
+    if env.get("OPENAI_COMPATIBLE_BASE_URL"):
+        config["openai_compatible_base_url"] = env["OPENAI_COMPATIBLE_BASE_URL"].strip()
+    if env.get("OPENAI_COMPATIBLE_API_KEY"):
+        config["openai_compatible_api_key"] = env["OPENAI_COMPATIBLE_API_KEY"].strip()
+    if "OPENAI_COMPATIBLE_MODELS" in env:
+        config["openai_compatible_models"] = _split_csv(env["OPENAI_COMPATIBLE_MODELS"])
+    if env.get("OLLAMA_BASE_URL"):
+        config["ollama_base_url"] = env["OLLAMA_BASE_URL"].strip()
+    if "OLLAMA_MODELS" in env:
+        config["ollama_models"] = _split_csv(env["OLLAMA_MODELS"])
     return config
 
 
@@ -223,11 +284,84 @@ def validate_config(config=None):
                     "generate a secure key with: python scripts/generate_api_key.py"
                 )
 
-    # default_model must be a real, configured model id.
+    _validate_provider_settings(config)
+
+    # default_model must be a real, configured model id (web registry or a
+    # model explicitly listed for one of the configured providers).
     from .models import MODELS
-    if config.get("default_model") not in MODELS:
+    known = set(MODELS)
+    for key in ("gemini_api_models", "openai_compatible_models", "ollama_models"):
+        models = config.get(key) or []
+        if not isinstance(models, list) or any(not isinstance(m, str) or not m.strip() for m in models):
+            raise ValueError(f"{key} must be a list of non-empty strings")
+        known.update(m.strip() for m in models)
+    default_model = config.get("default_model")
+    if isinstance(default_model, str):
+        default_model = default_model.strip()
+    if default_model not in known:
         raise ValueError(
             f"default_model {config.get('default_model')!r} is not a known model; "
-            f"known models: {', '.join(sorted(MODELS))}"
+            f"known models: {', '.join(sorted(known))}"
         )
+    return config
+
+
+def _validate_provider_url(label, value):
+    if value is None or value == "":
+        return
+    parsed = urlparse(str(value))
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"{label} must be an http(s) URL, got: {value!r}")
+
+
+def _validate_provider_settings(config):
+    for name in ("provider_failure_threshold", "provider_cooldown_seconds",
+                 "connect_timeout_sec"):
+        value = config.get(name)
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError(f"{name} must be an integer, got: {value!r}")
+    if not (1 <= config["provider_failure_threshold"] <= 100):
+        raise ValueError(
+            f"provider_failure_threshold must be in 1..100, got: "
+            f"{config['provider_failure_threshold']!r}")
+    if not (0 <= config["provider_cooldown_seconds"] <= 3600):
+        raise ValueError(
+            f"provider_cooldown_seconds must be in 0..3600, got: "
+            f"{config['provider_cooldown_seconds']!r}")
+    if not (1 <= config["connect_timeout_sec"] <= 120):
+        raise ValueError(
+            f"connect_timeout_sec must be in 1..120, got: {config['connect_timeout_sec']!r}")
+
+    priority = config.get("provider_priority")
+    if not isinstance(priority, list) or not priority:
+        raise ValueError("provider_priority must be a non-empty list of provider names")
+    clean_priority = []
+    for item in priority:
+        name = str(item).strip().lower() if isinstance(item, str) else item
+        if name not in PROVIDER_NAMES:
+            raise ValueError(
+                f"provider_priority contains unknown provider {item!r}; "
+                f"valid providers: {', '.join(PROVIDER_NAMES)}")
+        if name not in clean_priority:
+            clean_priority.append(name)
+    config["provider_priority"] = clean_priority
+
+    default_provider = config.get("default_provider")
+    if default_provider not in (None, ""):
+        name = str(default_provider).strip().lower()
+        if name not in PROVIDER_NAMES:
+            raise ValueError(
+                f"default_provider {default_provider!r} is unknown; "
+                f"valid providers: {', '.join(PROVIDER_NAMES)}")
+        config["default_provider"] = name
+    else:
+        config["default_provider"] = None
+
+    if not isinstance(config.get("enable_provider_fallback"), bool):
+        raise ValueError("enable_provider_fallback must be a boolean")
+
+    _validate_provider_url("gemini_api_base_url", config.get("gemini_api_base_url"))
+    _validate_provider_url("openai_compatible_base_url",
+                           config.get("openai_compatible_base_url"))
+    _validate_provider_url("ollama_base_url", config.get("ollama_base_url"))
     return config
