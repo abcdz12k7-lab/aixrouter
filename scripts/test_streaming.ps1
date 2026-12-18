@@ -12,12 +12,12 @@ $payload = @{
     model    = $Model
     messages = @(@{ role = "user"; content = "Count from 1 to 5 separated by spaces." })
     stream   = $true
-} | ConvertTo-Json -Depth 4
+} | ConvertTo-Json -Depth 4 -Compress
 
 Write-Host "Streaming from $BaseUrl/chat/completions (model=$Model)..." -ForegroundColor Cyan
-curl.exe -sS -N `
+$payload | curl.exe -sS -N `
     -H "Authorization: Bearer $($env:GATEWAY_API_KEY)" `
     -H "Content-Type: application/json" `
-    -d $payload `
+    --data-binary "@-" `
     "$BaseUrl/chat/completions"
 Write-Host ""
